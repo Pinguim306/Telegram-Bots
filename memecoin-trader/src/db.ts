@@ -601,7 +601,7 @@ export function getDailyStats(db: Db, ts: number): DailyStats {
 // ─────────────────────────────────────────────────────────────
 
 /** Onde o funil parou para este candidato. */
-export type DecisionStage = 'comprado' | 'risco' | 'ia' | 'capacidade';
+export type DecisionStage = 'comprado' | 'risco' | 'ia' | 'capacidade' | 'preco';
 
 export interface Decision {
   id: number;

@@ -41,9 +41,16 @@ export function buildTradeLocalBody(p: TradeLocalParams): Record<string, unknown
   };
 }
 
-/** true = o erro do Jupiter é "sem rota" — o caso que o fallback existe para cobrir. */
+/**
+ * true = o erro do Jupiter é "sem rota" — o caso que o fallback existe para
+ * cobrir. TOKEN_NOT_TRADABLE entra na conta: em dez/2026 ele voltou para 2 de 9
+ * tokens de curve negociáveis, e a venda deles ficava sem saída nenhuma.
+ */
 export function isNoRouteError(err: unknown): boolean {
-  return err instanceof Error && /NO_ROUTES_FOUND|COULD_NOT_FIND_ANY_ROUTE/i.test(err.message);
+  return (
+    err instanceof Error &&
+    /NO_ROUTES_FOUND|COULD_NOT_FIND_ANY_ROUTE|TOKEN_NOT_TRADABLE/i.test(err.message)
+  );
 }
 
 /** Busca a transação serializada pronta para assinar. */

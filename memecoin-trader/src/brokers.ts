@@ -7,7 +7,7 @@ import { curveRoundTripCostPct, curveSellSolOut, fetchCurveState } from './chain
 import { fetchTradeLocalTx, isNoRouteError } from './chains/solana/pumpportal-trade.js';
 import { WSOL_MINT } from './datasources/dexscreener.js';
 import type { Logger } from './log.js';
-import type { Broker, BuyFill, PairSnapshot, SellFill } from './types.js';
+import type { Broker, BuyFill, PairSnapshot, SellFill, SwapPricer } from './types.js';
 
 /**
  * Os dois executores atrás da mesma interface. O engine não distingue —
@@ -28,7 +28,7 @@ export class NoBalanceError extends Error {
 }
 
 // ─────────────────────────────────────────────────────────────
-//  Paper: simula fills com o preço real de mercado
+//  Paper: simula fills com o preço executável on-chain
 // ─────────────────────────────────────────────────────────────
 
 const PAPER_BALANCE_KEY = 'paper_balance_sol';
@@ -40,6 +40,12 @@ export class PaperBroker implements Broker {
     private readonly db: Db,
     private exec: ExecutionConfig,
     private sizing: SizingConfig,
+    /**
+     * Preço executável lido da rede. Sem ele (BSC), o fill usa o preço de tela
+     * com slippage fixa — que na Solana escondia o pedágio e o atraso do
+     * indexador, e fazia o paper aprovar o que perdia dinheiro no live.
+     */
+    private readonly pricer: SwapPricer | null = null,
   ) {}
 
   /** Painel salvou config novo — os próximos fills simulados já usam. */
@@ -63,13 +69,24 @@ export class PaperBroker implements Broker {
     kvSet(this.db, PAPER_BALANCE_KEY, String(this.sizing.paperStartBalanceSol));
   }
 
-  /** Paper não consulta agregador — decide pelo preço de tela, como sempre. */
+  /** Credita/debita o caixa simulado sem `await` no meio: vendas podem ser simultâneas. */
+  private moveCash(deltaSol: number): void {
+    const stored = Number(kvGet(this.db, PAPER_BALANCE_KEY) ?? this.sizing.paperStartBalanceSol);
+    const balance = Number.isFinite(stored) ? stored : 0;
+    kvSet(this.db, PAPER_BALANCE_KEY, String(balance + deltaSol));
+  }
+
+  /** Paper não consulta agregador: a marca vem da leitura em lote ou não existe. */
   async markValueSol(_mint: string, _tokensQty: number): Promise<number | null> {
     return null;
   }
 
+  async markManySol(positions: { mint: string; tokensQty: number }[]): Promise<Map<string, number>> {
+    return this.pricer ? this.pricer.quoteSells(positions) : new Map();
+  }
+
   async buy(
-    _mint: string,
+    mint: string,
     solAmount: number,
     snap: PairSnapshot,
     solPriceUsd: number,
@@ -79,17 +96,24 @@ export class PaperBroker implements Broker {
     if (solAmount > balance) {
       throw new Error(`Saldo paper insuficiente: ${balance.toFixed(4)} SOL < ${solAmount.toFixed(4)}`);
     }
-    // Slippage simulada: compra sai mais cara que o preço de tela.
-    const effPrice = snap.priceUsd * (1 + this.exec.paperSlippagePct / 100);
     const usdSpent = solAmount * solPriceUsd;
-    const tokensQty = usdSpent / effPrice;
+    const quoted = await this.pricer?.quoteBuy(mint, solAmount - this.exec.paperTxFeeSol).catch(() => null);
+    // Sem leitura on-chain: preço de tela com slippage simulada (compra mais cara).
+    const tokensQty = quoted ?? usdSpent / (snap.priceUsd * (1 + this.exec.paperSlippagePct / 100));
 
-    kvSet(this.db, PAPER_BALANCE_KEY, String(balance - solAmount));
-    return { tokensQty, solSpent: solAmount, usdSpent, priceUsd: effPrice, txSig: null, venue: 'paper' };
+    this.moveCash(-solAmount);
+    return {
+      tokensQty,
+      solSpent: solAmount,
+      usdSpent,
+      priceUsd: usdSpent / tokensQty,
+      txSig: null,
+      venue: 'paper',
+    };
   }
 
   async sell(
-    _mint: string,
+    mint: string,
     tokensQty: number,
     portionPct: number,
     snap: PairSnapshot,
@@ -99,18 +123,20 @@ export class PaperBroker implements Broker {
     if (solPriceUsd <= 0) throw new Error('Preço do SOL indisponível para o fill simulado');
     const pct = Math.min(100, Math.max(0, portionPct));
     const tokensSold = tokensQty * (pct / 100);
-    // Slippage simulada: venda sai mais barata que o preço de tela.
-    const effPrice = snap.priceUsd * (1 - this.exec.paperSlippagePct / 100);
-    const usdReceived = tokensSold * effPrice;
-    const solReceived = usdReceived / solPriceUsd;
+    const quoted = (await this.pricer?.quoteSells([{ mint, tokensQty: tokensSold }]).catch(() => null))?.get(mint);
+    // Sem leitura on-chain: preço de tela com slippage simulada (venda mais barata).
+    const solReceived =
+      quoted !== undefined
+        ? Math.max(0, quoted - this.exec.paperTxFeeSol)
+        : (tokensSold * snap.priceUsd * (1 - this.exec.paperSlippagePct / 100)) / solPriceUsd;
+    const usdReceived = solReceived * solPriceUsd;
 
-    const balance = await this.balanceSol();
-    kvSet(this.db, PAPER_BALANCE_KEY, String(balance + solReceived));
+    this.moveCash(solReceived);
     return {
       tokensSold,
       solReceived,
       usdReceived,
-      priceUsd: effPrice,
+      priceUsd: tokensSold > 0 ? usdReceived / tokensSold : 0,
       txSig: null,
       soldAll: pct >= 100,
       venue: 'paper',
@@ -133,6 +159,7 @@ export class LiveBroker implements Broker {
     private readonly jupiter: JupiterClient,
     private exec: ExecutionConfig,
     private readonly log: Logger,
+    private readonly pricer: SwapPricer | null = null,
   ) {}
 
   /** Painel salvou config novo — slippage/fees das próximas ordens já usam. */
@@ -151,6 +178,48 @@ export class LiveBroker implements Broker {
     if (!info) throw new Error(`Não consegui ler decimals do mint ${mint}`);
     this.decimalsCache.set(mint, info.decimals);
     return info.decimals;
+  }
+
+  /** Marca em lote pelas reservas on-chain. Só cobre pump.fun/pumpswap. */
+  async markManySol(positions: { mint: string; tokensQty: number }[]): Promise<Map<string, number>> {
+    return this.pricer ? this.pricer.quoteSells(positions) : new Map();
+  }
+
+  /**
+   * Fill medido na própria transação. A quote é o que se ESPERAVA pagar ou
+   * receber; numa saída com 15% de slippage a diferença decide se o trade foi
+   * bom, e sem a taxa de rede o PnL registrado era sempre otimista.
+   */
+  private async realFill(
+    txSig: string,
+    mint: string,
+    decimals: number,
+    quoted: { sol: number; tokens: number },
+  ): Promise<{ sol: number; tokens: number }> {
+    const fill = await this.chain.readFill(txSig, mint).catch(() => null);
+    const sol = fill ? Math.abs(fill.solDelta) : 0;
+    const raw = fill ? (fill.tokenDeltaRaw < 0n ? -fill.tokenDeltaRaw : fill.tokenDeltaRaw) : 0n;
+    if (sol <= 0 || raw <= 0n) {
+      this.log.warn({ mint, txSig }, 'Não consegui ler o fill real — registrando pela quote');
+      return quoted;
+    }
+    return { sol, tokens: rawToUi(raw, decimals) };
+  }
+
+  /**
+   * Depois de zerar um token, devolve o aluguel da conta dele. Roda por fora: a
+   * venda já aconteceu e nada aqui pode atrasá-la ou derrubá-la.
+   */
+  private reclaimRent(mint: string): void {
+    if (!this.exec.reclaimRent) return;
+    this.chain
+      .closeEmptyTokenAccounts(mint, this.exec.confirmTimeoutSec)
+      .then((sol) => {
+        if (sol > 0) this.log.info({ mint, solDevolvido: sol }, 'Conta do token fechada — aluguel devolvido');
+      })
+      .catch((err: Error) =>
+        this.log.warn({ mint, err: err.message }, 'Não consegui fechar a conta do token (aluguel fica retido)'),
+      );
   }
 
   /**
@@ -264,11 +333,10 @@ export class LiveBroker implements Broker {
       this.exec.confirmTimeoutSec,
     );
 
-    // Quantidades vêm da QUOTE (o fill real pode variar dentro da slippage).
-    // Preciso o suficiente para a contabilidade; a assinatura fica registrada
-    // para auditoria fina no explorer.
-    const solSpent = Number(quote.inAmount) / LAMPORTS_PER_SOL;
-    const tokensQty = rawToUi(quote.outAmount, decimals);
+    const { sol: solSpent, tokens: tokensQty } = await this.realFill(txSig, mint, decimals, {
+      sol: Number(quote.inAmount) / LAMPORTS_PER_SOL,
+      tokens: rawToUi(quote.outAmount, decimals),
+    });
     const usdSpent = solSpent * solPriceUsd;
     const priceUsd = tokensQty > 0 ? usdSpent / tokensQty : snap.priceUsd;
 
@@ -333,7 +401,7 @@ export class LiveBroker implements Broker {
       amount: effAmount,
       denominatedInSol: true,
       slippagePct: this.exec.fallbackBuySlippageBps / 100,
-      priorityFeeSol: this.exec.maxPriorityFeeLamports / LAMPORTS_PER_SOL,
+      priorityFeeSol: this.exec.fallbackPriorityFeeLamports / LAMPORTS_PER_SOL,
     });
     const txSig = await this.chain.signSendAndConfirm(
       Buffer.from(txBytes).toString('base64'),
@@ -341,15 +409,21 @@ export class LiveBroker implements Broker {
       this.exec.confirmTimeoutSec,
     );
 
-    const tokensQty = (await this.chain.tokenBalanceUi(mint)) - tokensBefore;
-    if (tokensQty <= 0) {
+    const byBalance = (await this.chain.tokenBalanceUi(mint)) - tokensBefore;
+    if (byBalance <= 0) {
       throw new Error(`Compra via pump.fun confirmou mas nenhum token chegou — confira ${txSig}`);
     }
-    const usdSpent = effAmount * solPriceUsd;
-    this.log.info({ mint, txSig, solSpent: effAmount, tokensQty }, 'Compra via pump.fun confirmada');
+    const { sol: solSpent, tokens: tokensQty } = await this.realFill(
+      txSig,
+      mint,
+      await this.mintDecimals(mint),
+      { sol: effAmount, tokens: byBalance },
+    );
+    const usdSpent = solSpent * solPriceUsd;
+    this.log.info({ mint, txSig, solSpent, tokensQty }, 'Compra via pump.fun confirmada');
     return {
       tokensQty,
-      solSpent: effAmount,
+      solSpent,
       usdSpent,
       priceUsd: usdSpent / tokensQty,
       txSig,
@@ -357,13 +431,15 @@ export class LiveBroker implements Broker {
     };
   }
 
-  /** Venda via PumpPortal trade-local, com SOL recebido medido pelo delta de saldo. */
+  /** Venda via PumpPortal trade-local, com o SOL recebido medido na transação. */
   private async sellViaPumpPortal(
     mint: string,
-    tokensSold: number,
+    decimals: number,
+    tokensToSell: number,
     soldAll: boolean,
     snap: PairSnapshot,
     solPriceUsd: number,
+    urgent: boolean,
   ): Promise<SellFill> {
     const wallet = this.chain.walletAddress();
     if (!wallet) throw new Error('Modo live sem carteira carregada');
@@ -373,10 +449,12 @@ export class LiveBroker implements Broker {
       publicKey: wallet,
       action: 'sell',
       mint,
-      amount: tokensSold,
+      amount: tokensToSell,
       denominatedInSol: false,
       slippagePct: this.exec.emergencySlippageBps / 100,
-      priorityFeeSol: this.exec.maxPriorityFeeLamports / LAMPORTS_PER_SOL,
+      priorityFeeSol:
+        (urgent ? this.exec.maxPriorityFeeLamports : this.exec.fallbackPriorityFeeLamports) /
+        LAMPORTS_PER_SOL,
     });
     const txSig = await this.chain.signSendAndConfirm(
       Buffer.from(txBytes).toString('base64'),
@@ -384,10 +462,14 @@ export class LiveBroker implements Broker {
       this.exec.confirmTimeoutSec,
     );
 
-    const solReceived = Math.max(0, (await this.chain.nativeBalanceSol()) - solBefore);
+    const { sol: solReceived, tokens: tokensSold } = await this.realFill(txSig, mint, decimals, {
+      sol: Math.max(0, (await this.chain.nativeBalanceSol()) - solBefore),
+      tokens: tokensToSell,
+    });
     const usdReceived = solReceived * solPriceUsd;
     const priceUsd = tokensSold > 0 && usdReceived > 0 ? usdReceived / tokensSold : snap.priceUsd;
     this.log.info({ mint, txSig, tokensSold, solReceived }, 'Venda via pump.fun confirmada');
+    if (soldAll) this.reclaimRent(mint);
     return { tokensSold, solReceived, usdReceived, priceUsd, txSig, soldAll, venue: 'pumpportal' };
   }
 
@@ -424,10 +506,12 @@ export class LiveBroker implements Broker {
         this.log.warn({ mint }, 'Jupiter sem rota — vendendo via pump.fun (PumpPortal)');
         return this.sellViaPumpPortal(
           mint,
+          decimals,
           rawToUi(sellRaw, decimals),
           pct >= 100 || sellRaw === raw,
           snap,
           solPriceUsd,
+          urgent,
         );
       }
       throw err;
@@ -445,12 +529,16 @@ export class LiveBroker implements Broker {
       this.exec.confirmTimeoutSec,
     );
 
-    const tokensSold = rawToUi(sellRaw, decimals);
-    const solReceived = Number(quote.outAmount) / LAMPORTS_PER_SOL;
+    const { sol: solReceived, tokens: tokensSold } = await this.realFill(txSig, mint, decimals, {
+      sol: Number(quote.outAmount) / LAMPORTS_PER_SOL,
+      tokens: rawToUi(sellRaw, decimals),
+    });
     const usdReceived = solReceived * solPriceUsd;
     const priceUsd = tokensSold > 0 && usdReceived > 0 ? usdReceived / tokensSold : snap.priceUsd;
 
     this.log.info({ mint, txSig, tokensSold, solReceived }, 'Venda live confirmada');
+    const soldAll = pct >= 100 || sellRaw === raw;
+    if (soldAll) this.reclaimRent(mint);
     // soldAll: 100% pedido OU o saldo real foi esvaziado. A contabilidade local
     // pode achar que "sobrou" (fill < quote, taxa de transferência) — se a
     // carteira zerou, não existe mais nada vendível e a posição TEM que fechar.
@@ -460,7 +548,7 @@ export class LiveBroker implements Broker {
       usdReceived,
       priceUsd,
       txSig,
-      soldAll: pct >= 100 || sellRaw === raw,
+      soldAll,
       venue: 'jupiter',
     };
   }

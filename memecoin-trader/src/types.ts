@@ -86,6 +86,12 @@ export interface OnchainTokenInfo {
   decimals: number;
   supplyRaw: bigint;
   supplyUi: number;
+  /**
+   * Moeda do pump.fun em "mayhem mode": o programa altera as reservas virtuais
+   * sem trade nenhum, e o preço despenca sem ninguém vender. undefined = não é
+   * do pump.fun ou a rede não informa.
+   */
+  mayhem?: boolean;
 }
 
 export interface HolderStats {
@@ -175,6 +181,20 @@ export interface SellFill {
 }
 
 /**
+ * Preço EXECUTÁVEL lido direto da rede (reservas da curve/pool), já com taxa e
+ * impacto. É a mesma conta no paper e no live — sem isso o paper negociava no
+ * preço de tela do indexador e aprovava estratégia que perde dinheiro de verdade.
+ */
+export interface SwapPricer {
+  /** SOL recebido ao vender cada quantidade agora. Mint ausente = não sei precificar. */
+  quoteSells(positions: { mint: string; tokensQty: number }[]): Promise<Map<string, number>>;
+  /** Tokens recebidos ao comprar com `solAmount` agora. null = não sei precificar. */
+  quoteBuy(mint: string, solAmount: number): Promise<number | null>;
+  /** Preço de tela (SOL por token, sem taxa nem impacto). Ausente = não sei precificar. */
+  spotPrices(mints: string[]): Promise<Map<string, number>>;
+}
+
+/**
  * Execução de ordens. PaperBroker simula com preço real; LiveBroker manda swap
  * de verdade via Jupiter. O engine não sabe a diferença — é assim que o modo
  * paper exercita exatamente o mesmo caminho de código que o live.
@@ -198,6 +218,11 @@ export interface Broker {
    * vendeu com +10% real, "take profit +41%" que devolveu -39%.
    */
   markValueSol(mint: string, tokensQty: number): Promise<number | null>;
+  /**
+   * A mesma marca para várias posições numa leitura só — é o que permite vigiar
+   * a cada poucos segundos. Mint ausente = o chamador tenta markValueSol.
+   */
+  markManySol?(positions: { mint: string; tokensQty: number }[]): Promise<Map<string, number>>;
   buy(mint: string, solAmount: number, snap: PairSnapshot, solPriceUsd: number): Promise<BuyFill>;
   /**
    * Vende `portionPct`% da posição. `tokensQty` é a quantidade que o BOT acha

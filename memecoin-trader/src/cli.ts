@@ -11,6 +11,8 @@ import { LiveBroker, PaperBroker } from './brokers.js';
 import { BscChain } from './chains/bsc/index.js';
 import { JupiterClient } from './chains/solana/jupiter.js';
 import { SolanaChain } from './chains/solana/index.js';
+import { PumpPricer } from './chains/solana/pumpprice.js';
+import { CurveScreener } from './chains/solana/watchlist.js';
 import {
   getDailyStats,
   listClosedPositions,
@@ -96,6 +98,8 @@ function buildSources(
   cfg: TraderConfig,
   pumpportal: PumpPortalFeed | null,
   chain: 'solana' | 'bsc',
+  /** Config VIVO (o painel troca) e leitor on-chain do pump.fun (só Solana). */
+  live: { getCfg: () => TraderConfig; pricer: PumpPricer | null },
 ): Sources {
   // As fontes de DESCOBERTA por HTTP são cacheadas (rate limit do GeckoTerminal);
   // enriquecimento e preço do nativo continuam frescos a cada tick. O PumpPortal
@@ -119,8 +123,30 @@ function buildSources(
     };
   };
 
+  const { pricer } = live;
+  let solUsd: number | null = null;
+  const screener = pricer
+    ? new CurveScreener(
+        (mints) => pricer.curves(mints),
+        () => ({
+          minMarketCapUsd: live.getCfg().entry.gates.minMarketCapUsd,
+          vetoMayhem: live.getCfg().risk.vetoMayhem,
+          solUsd,
+        }),
+      )
+    : null;
+
   return {
-    pumpportal: async () => pumpportal?.candidates() ?? [],
+    pumpportal: async () => {
+      const watchlist = pumpportal?.candidates() ?? [];
+      if (!screener || watchlist.length === 0) return watchlist;
+      // RPC indisponível: volta ao comportamento sem filtro em vez de cegar a
+      // fonte principal.
+      return screener.screen(watchlist).catch((err: Error) => {
+        logger.warn({ err: err.message }, 'Filtro on-chain da watchlist falhou — usando a lista crua');
+        return watchlist;
+      });
+    },
     trending: gtSource('trending', () => fetchTrendingPools(chain)),
     newPools: gtSource('new', () => fetchNewPools(chain)),
     dexPools: gtSource('dex', async () => {
@@ -173,7 +199,12 @@ function buildSources(
             return applyFlapTaxes(summary, flapSecurity.get(mint));
           }
         : (mint) => fetchRugcheck(mint, cfg.risk.rugcheckTimeoutMs),
-    solPriceUsd: () => fetchNativePriceUsd(chain),
+    solPriceUsd: async () => {
+      const price = await fetchNativePriceUsd(chain);
+      if (price !== null && price > 0) solUsd = price;
+      return price;
+    },
+    ...(pricer ? { spotPrices: (mints: string[]) => pricer.spotPrices(mints) } : {}),
   };
 }
 
@@ -187,6 +218,7 @@ async function buildCtx(): Promise<Ctx> {
   let chain: ChainAdapter;
   let broker: Broker;
   let pumpportal: PumpPortalFeed | null = null;
+  let pricer: PumpPricer | null = null;
 
   if (env.chain === 'bsc') {
     // FASE 1: BSC roda só em paper (assertLiveAllowed já barrou o live).
@@ -197,10 +229,11 @@ async function buildCtx(): Promise<Ctx> {
     const solana = await SolanaChain.connect(env.rpcUrls, keypair, logger);
     const jupiter = new JupiterClient(env.jupiterBaseUrl, env.jupiterApiKey);
     chain = solana;
+    pricer = new PumpPricer(solana.conn);
     broker =
       env.mode === 'live'
-        ? new LiveBroker(solana, jupiter, cfg.execution, logger)
-        : new PaperBroker(db, cfg.execution, cfg.sizing);
+        ? new LiveBroker(solana, jupiter, cfg.execution, logger, pricer)
+        : new PaperBroker(db, cfg.execution, cfg.sizing, pricer);
     pumpportal = cfg.discovery.pumpportal.enabled
       ? new PumpPortalFeed(cfg.discovery.pumpportal, logger)
       : null;
@@ -235,7 +268,7 @@ async function buildCtx(): Promise<Ctx> {
     db,
     broker,
     chain,
-    buildSources(cfg, pumpportal, env.chain),
+    buildSources(cfg, pumpportal, env.chain, { getCfg: () => cfgBox.current, pricer }),
     logger,
     advisor,
   );

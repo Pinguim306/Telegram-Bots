@@ -1,5 +1,5 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import type http from 'node:http';
+import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -177,5 +177,38 @@ describe('painel web', () => {
     expect(res.status).toBe(500);
     const body = (await res.json()) as { error: string };
     expect(body.error).toContain('Nenhuma posição aberta');
+  });
+
+  it('outro site aberto no navegador não consegue operar o bot', async () => {
+    const pause = (headers: Record<string, string>) =>
+      fetch(base + '/api/pause', { method: 'POST', headers, body: '{"paused":true}' });
+    // Formulário/fetch simples de outra página: chega sem pedir permissão antes.
+    expect((await pause({ 'content-type': 'text/plain' })).status).toBe(415);
+    const json = { 'content-type': 'application/json' };
+    expect((await pause({ ...json, origin: 'https://site-qualquer.com' })).status).toBe(403);
+    expect((await pause({ ...json, origin: 'null' })).status).toBe(403);
+    const o = (await (await fetch(base + '/api/overview')).json()) as { paused: boolean };
+    expect(o.paused).toBe(false);
+    // O próprio painel continua funcionando.
+    expect((await pause({ ...json, origin: base })).status).toBe(200);
+  });
+
+  it('domínio alheio apontado para 127.0.0.1 (DNS rebinding) é recusado', async () => {
+    const { port } = server.address() as AddressInfo;
+    const status = await new Promise<number>((resolve, reject) => {
+      http
+        .get({ port, host: '127.0.0.1', path: '/api/config', headers: { host: `mau.com:${port}` } }, (r) => {
+          r.resume();
+          resolve(r.statusCode ?? 0);
+        })
+        .on('error', reject);
+    });
+    expect(status).toBe(403);
+  });
+
+  it('overview traz desempenho e decisões para o painel', async () => {
+    const o = (await (await fetch(base + '/api/overview')).json()) as Record<string, any>;
+    expect(o.stats).toMatchObject({ n: 0, minSample: 100, byExitReason: [] });
+    expect(o.decisions).toEqual([]);
   });
 });

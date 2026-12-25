@@ -1,5 +1,5 @@
 {
-  "$comment": "Perfil padrão: SCALP de pump.fun — bonding curve (dexId pumpfun) e recém-graduados (pumpswap). Low cap, momentum atual, trades rápidos de ~10%. Calibrado contra tokens reais na curve (ex.: mcap ~$35k, 9min de vida, +300% em 5m, 1400 txns/h). O schema (src/config.ts) valida este arquivo no boot e o teste de config trava valores incoerentes.",
+  "$comment": "Perfil padrão: SCALP de pump.fun — bonding curve (dexId pumpfun) e recém-graduados (pumpswap). Low cap, momentum atual, trades rápidos: alvo de +25% vendendo 60% e o resto no trailing de 8%, stop de -12%. O schema (src/config.ts) valida este arquivo no boot e o teste de config trava valores incoerentes.",
   "loop": {
     "tickSec": 15,
     "candidatesPerTick": 3,

@@ -35,7 +35,7 @@ export interface TradeStats {
   /**
    * Pedágio de entrada: mediana de (primeira marca executável / preço do fill − 1).
    * Negativo = a posição já nasce valendo menos do que custou. null = nenhuma
-   * posição tem marca (é o caso do modo paper, que não cota o agregador).
+   * posição tem marca (é o caso da BSC, que não tem leitura on-chain de preço).
    */
   entryTollPct: { n: number; medianPct: number } | null;
   byExitReason: ExitReasonStat[];

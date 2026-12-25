@@ -13,9 +13,11 @@ PumpPortal (websocket: mints novos     GeckoTerminal (trending + new pools)
 e graduações do pump.fun, tempo real)  DexScreener (boosts)
               └──────────────┬──────────────┘
                              ▼
+      filtro on-chain da watchlist: market cap real, sem mayhem mode
+                             ▼
                   candidatos (dedupe + cooldown)
                              ▼
-              DexScreener: preço, volume, liquidez, txns
+     DexScreener: volume, liquidez, txns  +  preço lido on-chain
                              ▼
         gates de entrada ──► score de sinais (momentum, spike, pressão)
                              ▼
@@ -33,8 +35,8 @@ e graduações do pump.fun, tempo real)  DexScreener (boosts)
                              ▼
                   Jupiter (live)  ou  simulação (paper)
                              ▼
-        gestão contínua: stop loss · trailing · take profit ·
-        dreno de liquidez · tempo máximo · token sumido do indexador
+        gestão em laço PRÓPRIO, a cada 3s: stop loss · trailing ·
+        take profit · dreno de liquidez · tempo máximo · token sumido
 ```
 
 ---
@@ -134,9 +136,14 @@ Particularidades da curve que o código trata explicitamente:
   dado faltando. Para DEXes em `curveDexIds` os gates de liquidez são pulados e
   o piso de qualidade vira `minMarketCapUsd` (a venda de volta na curve é
   garantida pelo programa — não existe LP para o dev puxar);
-- **A "maior holder" da curve é o vault da própria curve** — as checagens de
-  concentração são desligadas para curve. Mint/freeze authority e extensões
-  Token-2022 continuam vetando integralmente: essas são a defesa real ali;
+- **A "maior holder" da curve é o vault da própria curve** — por isso ele é
+  excluído e a concentração é medida sobre o que está circulando
+  (`curveMaxTop1Pct`/`curveMaxTop10Pct`). Mint/freeze authority e extensões
+  Token-2022 vetam integralmente, como em qualquer token;
+- **Mayhem mode** é vetado (`risk.vetoMayhem`): em cerca de 30% dos lançamentos o
+  próprio programa mexe nas reservas virtuais e o preço muda sem trade nenhum;
+- **A taxa é 1,25% por lado** (medida on-chain). Comprar e vender custa ~2,5% antes
+  de qualquer movimento do preço;
 - `allowedDexIds` restringe as compras ao pump.fun; esvazie a lista para operar
   qualquer DEX.
 
@@ -167,10 +174,23 @@ as fontes HTTP seguem descobrindo. As fontes HTTP, por sua vez, servem o último
 resultado quando rate-limitadas (`sourceTtlSec`) — candidato de um minuto atrás é
 melhor que descoberta nenhuma.
 
+Nascem ~30 tokens por minuto no pump.fun e o DexScreener só responde por parte deles.
+Na Solana, antes de gastar consulta, o bot lê a **curve de cada mint da watchlist direto
+da rede** (100 por chamada) e só deixa passar quem graduou ou já tem pelo menos 70% de
+`minMarketCapUsd`. Quem está parado é relido a cada 5 min; quem tem comprador, a cada
+tick. Se o RPC falhar, volta a valer a lista crua.
+
 WSOL, stablecoins e LSTs estão em `excludeMints`. Token avaliado entra em cooldown
 (`tokenCooldownMin`) para não gastar RugCheck/RPC reanalisando a cada tick.
 
 ### 2. Gates de entrada (config `entry.gates`)
+
+**O preço usado nos gates é o da rede, não o do indexador.** Medindo os dois no mesmo
+segundo, em tokens com volume de verdade (mais de US$ 1.500 em 5min), o preço do
+DexScreener estava errado em mais de 12% em metade das leituras. O bot relê o preço
+on-chain e corrige junto o market cap e as variações: um "+20% em 5m" que na verdade já
+devolveu tudo é reprovado. Antes de mandar a ordem o preço é lido de novo, e se andou
+mais que `execution.maxEntryDriftPct` (8%) durante a análise a compra é cancelada.
 
 Filtros duros de qualidade de mercado: DEX permitida (`allowedDexIds`), liquidez
 mínima/máxima (fora da curve), volume 1h mínimo, idade mínima e máxima, mínimo de
@@ -198,6 +218,7 @@ exige `minScore`.
 
 - **freeze authority ativa** — o dono congela sua conta e você nunca mais vende;
 - **mint authority ativa** — supply infinito;
+- **mayhem mode do pump.fun** (`vetoMayhem`) — o preço muda sem haver trade;
 - **extensões honeypot do Token-2022** — `permanentDelegate` (confisca seus tokens),
   `transferHook` (código arbitrário decide se o transfer passa), `nonTransferable`,
   `defaultAccountState`, `pausable`;
@@ -259,6 +280,16 @@ Regras do desenho:
 
 ### 7. Saídas (config `exit`), em ordem de prioridade
 
+As saídas rodam num laço separado da busca de tokens. O preço **executável** de todas as
+posições (já com taxa e impacto) é lido da curve ou do pool a cada `pollSec` (3s); os
+dados do indexador, a cada `loop.tickSec`. Antes era um laço só: o stop era conferido uma
+vez por tick e esperava RugCheck, ligação entre carteiras e IA terminarem.
+
+O stop mede a partir do valor executável logo após a compra (o "baseline"), para o custo
+de entrar não contar como queda. Esse baseline não desce mais que
+`execution.maxRoundTripCostPct` abaixo do preço pago: uma queda antes da primeira leitura
+é perda de verdade.
+
 1. **Dreno de liquidez** — liquidez atual abaixo de `liquidityDrainPct`% da liquidez de
    entrada é rug em andamento; sai antes de qualquer conta de lucro;
 2. **Stop loss** (`stopLossPct`);
@@ -301,15 +332,17 @@ Regras de sobrevivência:
   não incluem o valor. Ainda assim: `.env` está no `.gitignore` — deixe assim.
 - **RPC dedicado** (Helius/QuickNode/Triton têm tier gratuito). O RPC público responde
   429 sob qualquer carga; o bot faz retry, mas em live latência é dinheiro.
-- No live, quantidades são registradas a partir da **quote** do Jupiter (o fill real pode
-  variar dentro da slippage). A assinatura da transação fica gravada em `orders` para
-  auditoria fina no Solscan. Vendas de 100% fecham a posição pelo que a carteira
+- No live, o que entra no histórico é o **fill real**, medido na própria transação (com a
+  taxa de rede). Se o RPC não entregar a transação a tempo, vale a quote. A assinatura
+  fica gravada em `orders` para auditoria no Solscan. Vendas de 100% fecham a posição pelo que a carteira
   **realmente** tinha (`soldAll`) — divergência contábil não deixa posição-zumbi.
 - Timeout de confirmação **não** é tratado como falha: uma transação transmitida continua
   válida até o blockhash vencer, então o bot resolve o destino de verdade (confirmada,
   falhada ou expirada) antes de reportar qualquer coisa. Se nem isso der resposta, o
   saldo real da carteira decide a reconciliação — compra que aterrissou vira posição
   (com stop loss), venda que aterrissou é contabilizada, e nada é re-executado às cegas.
+- Cada token comprado abre uma conta na carteira que retém ~0,002 SOL de aluguel. Depois
+  de vender tudo, o bot fecha a conta vazia e recupera esse valor (`reclaimRent`).
 - Compra é abortada se o impacto de preço da própria ordem passar de 10% — pool raso
   demais para o seu tamanho.
 
@@ -317,12 +350,16 @@ Regras de sobrevivência:
 
 Com `dashboard.enabled=true` (padrão), o `run` sobe um painel em
 **http://localhost:3877** (porta em `dashboard.port`) — escutando **apenas em
-127.0.0.1**, nunca exposto para a rede, sem nenhum segredo passando por ele.
+127.0.0.1**, nunca exposto para a rede, sem nenhum segredo passando por ele. Requisição
+vinda de outro site aberto no seu navegador é recusada.
 
 O que dá para fazer por lá:
 
 - **ver** saldo, PnL do dia, posições abertas (com PnL sobre o baseline executável),
   histórico de trades e o funil do último tick (candidatos → gates → compras);
+- **saber se está dando certo**: resultado por trade, taxa de acerto contra a necessária
+  para empatar, custo de entrada e onde o dinheiro é perdido, por motivo de saída;
+- **ver o que foi analisado nas últimas 24h** e por que cada token entrou ou não;
 - **pausar/retomar** novas compras (a gestão das posições abertas continua);
 - **vender** qualquer posição aberta (50% ou 100%) com um clique;
 - **editar a configuração inteira** com validação: salvar grava o `trader.json` e aplica
@@ -347,14 +384,22 @@ convivem separadas pela coluna `mode`.
 
 | Arquivo | Responsabilidade |
 | --- | --- |
-| `src/engine.ts` | O loop: gerenciar posições abertas **antes** de procurar entrada nova |
+| `src/engine.ts` | Dois laços independentes: vigiar posições abertas e procurar entrada nova |
 | `src/strategy.ts` | Entrada e saída — puro, sem I/O, todo testável offline |
 | `src/risk.ts` | Vetos + score — puro |
 | `src/sizing.ts` | Tamanho de posição e circuit breakers — puro |
 | `src/brokers.ts` | PaperBroker e LiveBroker atrás da mesma interface: o paper exercita o mesmo caminho de código do live |
-| `src/chains/solana/` | RPC, parse do mint account e extensões TLV do Token-2022, Jupiter |
-| `src/datasources/` | DexScreener, GeckoTerminal, RugCheck — parsing defensivo e testado |
-| `src/db.ts` | SQLite (WAL): posições, ordens, cooldown, estatística diária |
+| `src/snapshot.ts` | Corrige o snapshot do indexador com o preço on-chain — puro |
+| `src/stats.ts` | Estatística dos trades fechados (terminal e painel) — puro |
+| `src/chains/solana/` | RPC, parse do mint account e extensões TLV do Token-2022, Jupiter, fill real |
+| `src/chains/solana/pumpprice.ts` | Preço executável da curve e do pumpswap, em lote |
+| `src/chains/solana/watchlist.ts` | Filtro on-chain dos mints novos |
+| `src/chains/bsc/` | Leitura da BSC e análise de contrato |
+| `src/datasources/` | PumpPortal, DexScreener, GeckoTerminal, RugCheck, GoPlus, flap.sh — parsing defensivo e testado |
+| `src/advisor.ts` | Segunda opinião da IA |
+| `src/replay.ts` | Simulação das decisões do funil sobre velas reais |
+| `src/server.ts`, `src/dashboard-html.ts` | Painel web |
+| `src/db.ts` | SQLite (WAL): posições, ordens, cooldown, decisões, estatística diária |
 | `src/cli.ts` | Comandos de terminal |
 
 O engine recebe fontes, chain e broker por injeção — os testes rodam o laço completo
@@ -449,11 +494,15 @@ e o parse de mint account (em EVM a análise equivalente é de bytecode do contr
   inteiro (stop apertado, posição pequena, circuit breaker) existe para sobreviver à
   taxa base de -100% desse mercado, não para prometer lucro. **Espere perder** o que
   colocar; opere com o que pode perder.
-- **Paper é otimista.** O fill simulado aplica slippage fixa e ignora MEV, latência e
-  falha de transação. Resultado bom em paper é condição necessária, nem de longe
+- **Paper é otimista.** Na Solana o fill simulado usa as reservas reais da curve ou do
+  pool, com taxa e impacto; na BSC é o preço de tela com slippage fixa. Nos dois casos
+  ignora MEV, latência e falha de transação. Resultado bom em paper é condição necessária, nem de longe
   suficiente.
-- **Indexadores atrasam e erram.** Preço/volume do DexScreener têm segundos de atraso;
-  em pico de volatilidade o stop sai pior do que a tela mostrava.
+- **Indexadores atrasam e erram.** Na Solana o preço vem da rede, mas volume e contagem
+  de transações ainda são do DexScreener; na BSC, tudo.
+- **Stop não é garantia.** Numa gravação on-chain, cerca de metade das moedas ativas teve
+  alguma queda de 20% ou mais em menos de 3 segundos. Conferir a cada 3s reduz o atraso,
+  não elimina o salto: a perda pode passar bastante do stop configurado.
 - **`buys/sells` são contagens de transação**, não de carteiras únicas — wash trading
   infla os dois lados e o bot não distingue.
 - Os limiares padrão foram calibrados numa tarde contra o mercado real, mas **o mercado

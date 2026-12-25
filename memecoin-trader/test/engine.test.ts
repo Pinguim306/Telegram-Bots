@@ -111,6 +111,22 @@ class MarkSpyBroker extends PaperBroker {
   }
 }
 
+/** PaperBroker com leitura em lote — o caminho da passagem rápida. */
+class BatchMarkBroker extends PaperBroker {
+  markSol: number | null = null;
+  sells = 0;
+  /** Segura a venda no ar, como uma confirmação demorada no live. */
+  gate: Promise<void> | null = null;
+  override async markManySol(positions: { mint: string }[]): Promise<Map<string, number>> {
+    return new Map(this.markSol === null ? [] : positions.map((p) => [p.mint, this.markSol!]));
+  }
+  override async sell(...args: Parameters<PaperBroker['sell']>) {
+    this.sells++;
+    await this.gate;
+    return super.sell(...args);
+  }
+}
+
 /** PaperBroker cujas VENDAS sempre falham — exercita o watchdog de posição presa. */
 class FailingSellBroker extends PaperBroker {
   failures = 0;
@@ -415,8 +431,8 @@ describe('TraderEngine', () => {
     await engine.tick(T0);
     const pos = listOpenPositions(db, 'paper')[0]!;
     const solUsd = 200;
-    // Marca 7% abaixo do preço de entrada: o custo real de entrar (impacto + taxas).
-    const baselinePrice = pos.entryPriceUsd * 0.93;
+    // Marca 5% abaixo do preço de entrada: o custo real de entrar (impacto + taxas).
+    const baselinePrice = pos.entryPriceUsd * 0.95;
     broker.markSol = (baselinePrice * pos.tokensQty) / solUsd;
 
     // Tick 2: o indexador MENTE -60% (cenário BALDCHUA real). Com marca
@@ -740,6 +756,144 @@ describe('TraderEngine', () => {
 
     await engine.tick(T0);
     expect(listOpenPositions(db, 'paper')).toHaveLength(0);
+  });
+});
+
+describe('vigia de preço (passagem rápida)', () => {
+  const solUsd = 200;
+
+  async function openPosition(state: { snap: PairSnapshot | null }, sources = fakeSources(state)) {
+    const broker = new BatchMarkBroker(db, cfg.execution, cfg.sizing);
+    const engine = new TraderEngine(cfg, db, broker, new FakeChain(), sources, log);
+    await engine.tick(T0);
+    const pos = listOpenPositions(db, 'paper')[0]!;
+    const setMark = (vsEntry: number) => {
+      broker.markSol = (pos.entryPriceUsd * vsEntry * pos.tokensQty) / solUsd;
+    };
+    return { broker, engine, pos, setMark };
+  }
+
+  it('queda ANTES da primeira marca não rebaixa o baseline: o stop dispara na hora', async () => {
+    const { engine, setMark } = await openPosition({ snap: snap() });
+    // 25% abaixo já na primeira leitura. Antes, isso virava o baseline e o stop
+    // só dispararia 12% abaixo DISSO.
+    setMark(0.75);
+    await Promise.all(await engine.watchPrices(T0 + 3));
+    const closed = listClosedPositions(db, 'paper')[0]!;
+    expect(closed.exitReason).toContain('stop loss');
+    expect(closed.exitTs).toBe(T0 + 3);
+  });
+
+  it('pedágio normal de entrada não é stop; a queda depois dele é — sem consultar o indexador', async () => {
+    let pairsCalls = 0;
+    const state = { snap: snap() as PairSnapshot | null };
+    const base = fakeSources(state);
+    const { engine, setMark } = await openPosition(state, {
+      ...base,
+      pairs: (mints) => {
+        pairsCalls++;
+        return base.pairs(mints);
+      },
+    });
+    const before = pairsCalls;
+    setMark(0.97);
+    await Promise.all(await engine.watchPrices(T0 + 3));
+    expect(listOpenPositions(db, 'paper')).toHaveLength(1);
+    setMark(0.97 * 0.87);
+    await Promise.all(await engine.watchPrices(T0 + 6));
+    expect(listOpenPositions(db, 'paper')).toHaveLength(0);
+    expect(pairsCalls).toBe(before);
+  });
+
+  it('leitura que falha não vende nem conta como falta de dado', async () => {
+    const { engine, broker } = await openPosition({ snap: snap() });
+    broker.markSol = null;
+    for (let i = 1; i <= 10; i++) await Promise.all(await engine.watchPrices(T0 + i * 3));
+    const open = listOpenPositions(db, 'paper');
+    expect(open).toHaveLength(1);
+    expect(open[0]!.staleTicks).toBe(0);
+  });
+
+  it('venda em andamento não é repetida pela passagem seguinte nem pelo painel', async () => {
+    const { engine, broker, setMark } = await openPosition({ snap: snap() });
+    setMark(0.97);
+    await engine.watchPrices(T0 + 3);
+    let release = (): void => {};
+    broker.gate = new Promise((resolve) => (release = resolve));
+    setMark(0.6);
+    const first = await engine.watchPrices(T0 + 6);
+    expect(first).toHaveLength(1);
+    expect(await engine.watchPrices(T0 + 9)).toHaveLength(0);
+    await expect(engine.manualSell(MINT, 100)).rejects.toThrow(/andamento/);
+    release();
+    await Promise.all(first);
+    expect(broker.sells).toBe(1);
+    expect(listClosedPositions(db, 'paper')).toHaveLength(1);
+  });
+
+  it('com a busca de tokens travada, o laço de saída ainda fecha a posição', async () => {
+    const state = { snap: snap() as PairSnapshot | null };
+    const fast = { ...cfg, exit: { ...cfg.exit, pollSec: 1 }, loop: { ...cfg.loop, tickSec: 5 } };
+    const broker = new BatchMarkBroker(db, fast.execution, fast.sizing);
+    const sources = fakeSources(state);
+    const engine = new TraderEngine(fast, db, broker, new FakeChain(), sources, log);
+    await engine.tick();
+    const pos = listOpenPositions(db, 'paper')[0]!;
+    broker.markSol = (pos.entryPriceUsd * 0.5 * pos.tokensQty) / solUsd;
+
+    let unblock = (): void => {};
+    const stuck = new Promise<Candidate[]>((resolve) => (unblock = () => resolve([])));
+    sources.trending = () => stuck;
+    const running = engine.runLoop();
+    await expect.poll(() => listOpenPositions(db, 'paper').length, { timeout: 4_000 }).toBe(0);
+    engine.stop();
+    unblock();
+    await running;
+  });
+});
+
+describe('preço on-chain na entrada', () => {
+  it('gate decide pelo preço real: indexador atrasado escondendo um dump não compra', async () => {
+    const state = { snap: snap() as PairSnapshot | null };
+    const sources: Sources = {
+      ...fakeSources(state),
+      // Metade do priceNative do snapshot: o +4% de 5m do indexador é -48% real.
+      spotPrices: async () => new Map([[MINT, 0.0000025]]),
+    };
+    const broker = new PaperBroker(db, cfg.execution, cfg.sizing);
+    const engine = new TraderEngine(cfg, db, broker, new FakeChain(), sources, log);
+    await engine.tick(T0);
+    expect(listOpenPositions(db, 'paper')).toHaveLength(0);
+    expect(engine.lastTick!.gateTally).toEqual({ queda_5m: 1 });
+  });
+
+  it('preço que dispara durante a análise cancela a compra e fica registrado', async () => {
+    const state = { snap: snap() as PairSnapshot | null };
+    let reads = 0;
+    const sources: Sources = {
+      ...fakeSources(state),
+      spotPrices: async () => new Map([[MINT, reads++ === 0 ? 0.000005 : 0.000006]]),
+    };
+    const broker = new PaperBroker(db, cfg.execution, cfg.sizing);
+    const engine = new TraderEngine(cfg, db, broker, new FakeChain(), sources, log);
+    await engine.tick(T0);
+    expect(listOpenPositions(db, 'paper')).toHaveLength(0);
+    const [decision] = listDecisions(db, 'paper', T0 - 1);
+    expect(decision!.stage).toBe('preco');
+    expect(decision!.outcome).toContain('20.0%');
+  });
+
+  it('leitura on-chain fora do ar não para o bot: vale o preço do indexador', async () => {
+    const sources: Sources = {
+      ...fakeSources({ snap: snap() }),
+      spotPrices: async () => {
+        throw new Error('429');
+      },
+    };
+    const broker = new PaperBroker(db, cfg.execution, cfg.sizing);
+    const engine = new TraderEngine(cfg, db, broker, new FakeChain(), sources, log);
+    await engine.tick(T0);
+    expect(listOpenPositions(db, 'paper')).toHaveLength(1);
   });
 });
 

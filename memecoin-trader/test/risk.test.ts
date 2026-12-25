@@ -54,6 +54,12 @@ describe('assessRisk', () => {
     expect(report.flags.some((f) => f.id === 'freeze_authority' && f.severity === 'veto')).toBe(true);
   });
 
+  it('veta moeda em mayhem mode — e só quando o operador quer', () => {
+    const mayhem = input({ onchain: { ...cleanOnchain, mayhem: true } });
+    expect(assessRisk(mayhem, cfg).verdict).toBe('vetoed');
+    expect(assessRisk(mayhem, { ...cfg, vetoMayhem: false }).verdict).toBe('approved');
+  });
+
   it('veta mint authority ativa', () => {
     const report = assessRisk(input({ onchain: { ...cleanOnchain, mintAuthorityActive: true } }), cfg);
     expect(report.verdict).toBe('vetoed');

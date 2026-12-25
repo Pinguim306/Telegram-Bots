@@ -1,13 +1,17 @@
 import {
+  ComputeBudgetProgram,
   Connection,
   Keypair,
   PublicKey,
+  TransactionInstruction,
+  TransactionMessage,
   VersionedTransaction,
+  type ParsedTransactionMeta,
 } from '@solana/web3.js';
 import type { Logger } from '../../log.js';
 import type { ChainAdapter, ChainKey, OnchainTokenInfo, HolderStats } from '../../types.js';
 import { analyzeHolderLinkage } from './linkage.js';
-import { curveTokenAccount } from './pumpcurve.js';
+import { curveAddress, curveTokenAccount, parseCurveAccount } from './pumpcurve.js';
 import {
   MINT_ACCOUNT_MIN_SIZE,
   parseMintAccount,
@@ -60,6 +64,47 @@ export function computeHolderStats(
     top10Pct: pctOf(held.slice(0, 10).reduce((a, b) => a + b, 0n)),
     holderCount: null,
     source: 'onchain',
+  };
+}
+
+/** O que uma transação confirmada fez na carteira, medido nela mesma. */
+export interface TxFill {
+  /**
+   * SOL que entrou (+) ou saiu (-) da carteira, já com taxa de rede e
+   * prioridade. O aluguel da conta de token fica de fora: volta quando a conta
+   * é fechada, não é custo do trade.
+   */
+  solDelta: number;
+  /** Variação do saldo do token, em unidades cruas. */
+  tokenDeltaRaw: bigint;
+}
+
+/** Matemática pura do fill de uma transação — exportada para teste. */
+export function computeTxFill(
+  meta: Pick<
+    ParsedTransactionMeta,
+    'preBalances' | 'postBalances' | 'preTokenBalances' | 'postTokenBalances'
+  >,
+  accountKeys: string[],
+  owner: string,
+  mint: string,
+): TxFill | null {
+  const wallet = accountKeys.indexOf(owner);
+  if (wallet < 0) return null;
+  const mine = (list: ParsedTransactionMeta['preTokenBalances']) =>
+    (list ?? []).filter((b) => b.owner === owner && b.mint === mint);
+  const sum = (list: ParsedTransactionMeta['preTokenBalances']) =>
+    mine(list).reduce((total, b) => total + BigInt(b.uiTokenAmount.amount), 0n);
+
+  const delta = (i: number) => (meta.postBalances[i] ?? 0) - (meta.preBalances[i] ?? 0);
+  const tokenAccounts = new Set(
+    [...mine(meta.preTokenBalances), ...mine(meta.postTokenBalances)].map((b) => b.accountIndex),
+  );
+  let lamports = delta(wallet);
+  for (const i of tokenAccounts) lamports += delta(i);
+  return {
+    solDelta: lamports / LAMPORTS_PER_SOL,
+    tokenDeltaRaw: sum(meta.postTokenBalances) - sum(meta.preTokenBalances),
   };
 }
 
@@ -158,8 +203,11 @@ export class SolanaChain implements ChainAdapter {
     } catch {
       return null;
     }
-    const account = await this.conn.getAccountInfo(pubkey);
+    // A curve do pump.fun vem na mesma chamada: é ela que diz se a moeda está em
+    // mayhem mode. Token que não é do pump.fun simplesmente não tem essa conta.
+    const [account, curveInfo] = await this.conn.getMultipleAccountsInfo([pubkey, curveAddress(mint)]);
     if (!account || account.data.length < MINT_ACCOUNT_MIN_SIZE) return null;
+    const curve = curveInfo ? parseCurveAccount(curveInfo.data) : null;
 
     const owner = account.owner.toBase58();
     const token2022 = owner === TOKEN_2022_PROGRAM_ID;
@@ -182,6 +230,7 @@ export class SolanaChain implements ChainAdapter {
       decimals: parsed.decimals,
       supplyRaw: parsed.supplyRaw,
       supplyUi: rawToUi(parsed.supplyRaw, parsed.decimals),
+      ...(curve ? { mayhem: curve.mayhem } : {}),
     };
   }
 
@@ -283,6 +332,75 @@ export class SolanaChain implements ChainAdapter {
       if (err instanceof Error && err.message.includes('falhou on-chain')) throw err;
       return this.resolveOutcome(signature, lvbh);
     }
+  }
+
+  /**
+   * Fill REAL de uma transação confirmada. A quote é uma promessa: o fill varia
+   * dentro da slippage (15% numa saída urgente) e não inclui a taxa de rede.
+   * null = o RPC não entregou a transação a tempo; o chamador usa a quote.
+   */
+  async readFill(signature: string, mint: string): Promise<TxFill | null> {
+    const owner = this.requireKeypair().publicKey.toBase58();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
+      try {
+        const tx = await this.conn.getParsedTransaction(signature, {
+          commitment: 'confirmed',
+          maxSupportedTransactionVersion: 0,
+        });
+        if (!tx?.meta) continue;
+        const keys = tx.transaction.message.accountKeys.map((k) => k.pubkey.toBase58());
+        return computeTxFill(tx.meta, keys, owner, mint);
+      } catch {
+        // RPC piscou — tenta de novo; sem resposta, vale a quote.
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Fecha as contas VAZIAS de um token e devolve o aluguel (~0,002 SOL cada) à
+   * carteira. O programa de tokens recusa fechar conta com saldo, então um erro
+   * aqui nunca queima token. Devolve quantos SOL voltaram.
+   */
+  async closeEmptyTokenAccounts(mint: string, confirmTimeoutSec: number): Promise<number> {
+    const owner = this.requireKeypair().publicKey;
+    const res = await this.conn.getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(mint) });
+    const empty = res.value.filter(
+      ({ account }) =>
+        (account.data as { parsed?: { info?: { tokenAmount?: { amount?: string } } } }).parsed?.info
+          ?.tokenAmount?.amount === '0',
+    );
+    if (empty.length === 0) return 0;
+
+    const { blockhash, lastValidBlockHeight } = await this.conn.getLatestBlockhash();
+    const message = new TransactionMessage({
+      payerKey: owner,
+      recentBlockhash: blockhash,
+      instructions: [
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 20_000 * empty.length }),
+        ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 100_000 }),
+        ...empty.map(
+          ({ pubkey, account }) =>
+            new TransactionInstruction({
+              programId: account.owner,
+              keys: [
+                { pubkey, isSigner: false, isWritable: true },
+                { pubkey: owner, isSigner: false, isWritable: true },
+                { pubkey: owner, isSigner: true, isWritable: false },
+              ],
+              data: Buffer.from([9]), // CloseAccount
+            }),
+        ),
+      ],
+    }).compileToV0Message();
+    const tx = new VersionedTransaction(message);
+    await this.signSendAndConfirm(
+      Buffer.from(tx.serialize()).toString('base64'),
+      lastValidBlockHeight,
+      confirmTimeoutSec,
+    );
+    return empty.reduce((total, { account }) => total + account.lamports, 0) / LAMPORTS_PER_SOL;
   }
 
   /**

@@ -45,6 +45,10 @@ export const DASHBOARD_HTML = `<!doctype html>
   th { text-align: left; color: var(--dim); font-weight: 500; padding: 4px 10px 4px 0; white-space: nowrap; }
   td { padding: 5px 10px 5px 0; border-top: 1px solid var(--border); white-space: nowrap; }
   .pos { color: var(--green); } .neg { color: var(--red); } .dim { color: var(--dim); }
+  .card .note { color: var(--dim); font-size: 12px; margin-top: 2px; }
+  .hint { color: var(--dim); font-size: 13px; margin: 0 0 10px; }
+  .hint.warn { color: var(--amber); }
+  .wrapcell { white-space: normal; min-width: 180px; }
   .funnel { color: var(--dim); font-size: 13px; }
   .funnel b { color: var(--text); }
   #cfgform fieldset { border: 1px solid var(--border); border-radius: 8px; margin: 0 0 12px; padding: 10px 14px; }
@@ -81,8 +85,29 @@ export const DASHBOARD_HTML = `<!doctype html>
   </div>
 
   <section>
+    <h2>Desempenho</h2>
+    <p id="perfHint" class="hint">sem trades fechados ainda</p>
+    <div class="cards" id="perfCards" style="display:none">
+      <div class="card"><div class="label">Resultado por trade</div>
+        <div class="value" id="expectancy"></div><div class="note" id="expectancyNote"></div></div>
+      <div class="card"><div class="label">Taxa de acerto</div>
+        <div class="value" id="winRate"></div><div class="note" id="winRateNote"></div></div>
+      <div class="card"><div class="label">Acerto para empatar</div>
+        <div class="value" id="breakeven"></div><div class="note" id="breakevenNote"></div></div>
+      <div class="card"><div class="label">Custo ao entrar</div>
+        <div class="value" id="toll"></div><div class="note" id="tollNote"></div></div>
+    </div>
+    <div class="tablewrap"><table id="exitTable"></table></div>
+  </section>
+
+  <section>
     <h2>Último tick</h2>
     <div id="funnel" class="funnel">aguardando o primeiro tick…</div>
+  </section>
+
+  <section>
+    <h2>Tokens analisados (24h)</h2>
+    <div class="tablewrap"><table id="decisionTable"></table></div>
   </section>
 
   <section>
@@ -164,6 +189,49 @@ async function sell(mint, pct) {
   refresh();
 }
 
+// Ids dos filtros → o que eles querem dizer para quem opera.
+const GATES = {
+  volume: 'pouco volume em 1h', dex: 'fora do pump.fun', ritmo: 'volume por minuto baixo',
+  idade_min: 'novo demais', idade_max: 'velho demais', idade_null: 'idade desconhecida',
+  mcap_min: 'market cap baixo', mcap_max: 'market cap alto', mcap_null: 'market cap desconhecido',
+  liq_min: 'liquidez baixa', liq_max: 'liquidez alta', liq_null: 'liquidez desconhecida',
+  txns: 'poucas transações', txns_ritmo: 'transações por minuto baixas', ratio: 'poucas compras x vendas',
+  queda_5m: 'caindo forte em 5min', sem_preco: 'sem preço', score: 'sinal fraco',
+  risco: 'reprovado no risco', ia: 'reprovado pela IA', preco: 'preço andou na análise',
+};
+const STAGES = {
+  comprado: 'Comprado', risco: 'Risco', ia: 'IA', capacidade: 'Sem vaga/saldo', preco: 'Preço andou',
+};
+const signed = (v, d) => (v >= 0 ? '+' : '') + Number(v).toFixed(d);
+
+function renderStats(s) {
+  const has = s && s.n > 0;
+  $('perfCards').style.display = has ? '' : 'none';
+  $('exitTable').style.display = has ? '' : 'none';
+  const hint = $('perfHint');
+  if (!has) return;
+  const small = s.n < s.minSample;
+  hint.className = small ? 'hint warn' : 'hint';
+  hint.textContent = s.n + (s.n === 1 ? ' trade fechado, ' : ' trades fechados, ') + signed(s.totalPnlSol, 4) + ' SOL no total.' +
+    (small ? ' Ainda é pouco para concluir: espere uns ' + s.minSample + ' antes de mudar a estratégia.' : '');
+  const ex = $('expectancy');
+  ex.textContent = signed(s.expectancySol, 4) + ' SOL';
+  ex.className = 'value ' + (s.expectancySol >= 0 ? 'pos' : 'neg');
+  $('expectancyNote').textContent = 'ganho médio ' + fmtPct(s.avgWinPct) + ' · perda média ' + fmtPct(s.avgLossPct);
+  $('winRate').textContent = s.winRatePct.toFixed(0) + '%';
+  $('winRateNote').textContent = 'provável entre ' + s.winRateCi95[0].toFixed(0) + '% e ' + s.winRateCi95[1].toFixed(0) + '%';
+  $('breakeven').textContent = s.breakevenWrPct == null ? '?' : s.breakevenWrPct.toFixed(0) + '%';
+  $('breakevenNote').textContent = 'com os ganhos e perdas atuais';
+  $('toll').textContent = s.entryTollPct ? fmtPct(s.entryTollPct.medianPct) : '?';
+  $('tollNote').textContent = s.medianHoldMin == null ? '' : 'posição dura ' + s.medianHoldMin.toFixed(1) + ' min (mediana)';
+  renderTable($('exitTable'), ['Motivo da saída', 'Trades', 'Resultado'],
+    s.byExitReason.map((e) => (r) => {
+      cell(r, e.reason);
+      cell(r, e.n);
+      cell(r, signed(e.pnlSol, 4) + ' SOL', e.pnlSol >= 0 ? 'pos' : 'neg');
+    }));
+}
+
 let paused = false;
 async function refresh() {
   let o;
@@ -200,9 +268,20 @@ async function refresh() {
       f.append(time + ' — candidatos ', strong(t.candidates), ' → com par ', strong(t.withPair),
         ' → aptos ', strong(t.eligible), ' → analisados ', strong(t.analyzed), ' → compras ', strong(t.bought));
       const gates = Object.entries(t.gateTally || {}).sort((a, b) => b[1] - a[1]).slice(0, 5);
-      if (gates.length) f.append(' · gates: ' + gates.map(([k, v]) => k + '=' + v).join(', '));
+      if (gates.length) f.append(' · reprovados por: ' + gates.map(([k, v]) => (GATES[k] || k) + ' (' + v + ')').join(', '));
     }
   }
+
+  renderStats(o.stats);
+  renderTable($('decisionTable'), ['Hora', 'Token', 'Mint', 'Sinal', 'Decisão', 'Motivo'],
+    (o.decisions || []).map((d) => (r) => {
+      cell(r, new Date(d.ts * 1000).toLocaleTimeString('pt-BR'), 'dim');
+      cell(r, d.symbol);
+      cell(r, shortMint(d.mint), 'dim');
+      cell(r, d.entryScore);
+      cell(r, STAGES[d.stage] || d.stage, d.stage === 'comprado' ? 'pos' : '');
+      cell(r, d.outcome, 'dim wrapcell');
+    }));
 
   renderTable($('openTable'),
     ['Token', 'Mint', 'Gasto', 'Baseline', 'Preço atual', 'PnL', 'MC entr.', 'Tempo', 'IA/motivos', ''],

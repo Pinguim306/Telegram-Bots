@@ -27,6 +27,7 @@ import {
 import type { Logger } from './log.js';
 import { assessRisk, type RiskReport } from './risk.js';
 import { blockReason, positionSizeSol } from './sizing.js';
+import { repriceSnap, spotToUsd } from './snapshot.js';
 import {
   evaluateEntry,
   evaluateExit,
@@ -68,6 +69,11 @@ export interface Sources {
   pairs(mints: string[]): Promise<Map<string, PairSnapshot>>;
   rugcheck(mint: string): Promise<RugcheckSummary>;
   solPriceUsd(): Promise<number | null>;
+  /**
+   * Preço atual lido direto da rede (SOL por token), em lote. Ausente em rede
+   * sem essa leitura; mint fora do mapa = vale o preço do indexador.
+   */
+  spotPrices?(mints: string[]): Promise<Map<string, number>>;
 }
 
 /**
@@ -124,6 +130,8 @@ function snapMcap(snap: PairSnapshot | null): number | null {
 }
 
 const LAST_SOL_USD_KEY = 'last_sol_usd';
+/** Pedágio máximo assumido (%) quando o teto de custo round-trip está desligado. */
+const DEFAULT_MAX_TOLL_PCT = 6;
 
 /** Foto do último tick — o que o painel web mostra sem refazer trabalho nenhum. */
 export interface TickSummary {
@@ -143,13 +151,13 @@ export class TraderEngine {
   private paused = false;
   /** Última foto do funil — consumida pelo painel web. */
   lastTick: TickSummary | null = null;
-  /**
-   * PnL NÃO-realizado das posições abertas (marca executável), atualizado a
-   * cada gestão. Alimenta o circuit breaker: uma posição afundando -0,3 SOL
-   * "não existia" para a trava diária até virar venda — dia de cauda gorda
-   * continuava comprando com o buraco já aberto.
-   */
-  private openUnrealizedSol = 0;
+  /** PnL não-realizado de cada posição, na última leitura que deu certo. */
+  private readonly unrealizedById = new Map<number, number>();
+  /** Último snapshot do indexador por mint em carteira (mcap da saída rápida). */
+  private lastSnaps = new Map<string, PairSnapshot>();
+  /** Posições com venda em andamento — duas passagens não vendem a mesma coisa. */
+  private readonly selling = new Set<number>();
+  private lastSolUsd: number | null = null;
   /** Vendas FALHADAS consecutivas por posição — arma o watchdog de posição presa. */
   private readonly sellFailures = new Map<number, number>();
 
@@ -169,11 +177,18 @@ export class TraderEngine {
 
   /**
    * PnL NÃO-realizado das posições abertas, pela marca executável. Alimenta o
-   * circuit breaker e agora também o painel — era calculado a cada tick e
-   * nunca exibido, então um buraco aberto ficava invisível para o operador.
+   * painel e o circuit breaker: uma posição afundando -0,3 SOL "não existia"
+   * para a trava diária até virar venda. Soma só o que está ABERTO agora —
+   * posição fechada já virou PnL realizado e não pode contar duas vezes.
    */
   get unrealizedSol(): number {
-    return this.openUnrealizedSol;
+    let total = 0;
+    const open = new Set(listOpenPositions(this.db, this.broker.mode).map((p) => p.id));
+    for (const [id, value] of this.unrealizedById) {
+      if (open.has(id)) total += value;
+      else this.unrealizedById.delete(id);
+    }
+    return total;
   }
 
   /** Pausa NOVAS entradas (painel web). A gestão das posições abertas continua. */
@@ -201,22 +216,73 @@ export class TraderEngine {
       { mode: this.broker.mode, tickSec: this.cfg.loop.tickSec },
       'Engine iniciado — Ctrl+C para parar',
     );
+    await Promise.all([this.exitLoop(), this.scanLoop()]);
+    this.log.info('Engine parado');
+  }
+
+  /**
+   * Vigia as posições SEM depender da busca de tokens. Num laço só, o stop
+   * esperava a análise dos candidatos terminar: RugCheck, ligação entre
+   * carteiras e IA somam mais de meio minuto por token no pior caso.
+   */
+  private async exitLoop(): Promise<void> {
+    const running = new Set<Promise<unknown>>();
+    const track = (work: Promise<unknown>): void => {
+      const guarded: Promise<unknown> = work
+        // Uma passagem que explode não pode matar o processo: a posição aberta
+        // continua lá e a próxima passagem é a chance de sair dela.
+        .catch((err: Error) => this.log.error({ err: err.message }, 'Gestão de posições falhou'))
+        .finally(() => running.delete(guarded));
+      running.add(guarded);
+    };
+    let fullAt = 0;
+    let fullRunning = false;
+    while (!this.stopped) {
+      const started = Date.now();
+      if (!fullRunning && started - fullAt >= this.cfg.loop.tickSec * 1000) {
+        fullAt = started;
+        fullRunning = true;
+        track(this.manageOnce().finally(() => (fullRunning = false)));
+      }
+      try {
+        for (const sell of await this.watchPrices()) track(sell);
+      } catch (err) {
+        this.log.error({ err: (err as Error).message }, 'Vigia de preço falhou');
+      }
+      const waitMs = Math.max(500, this.cfg.exit.pollSec * 1000 - (Date.now() - started));
+      await interruptibleSleep(waitMs, () => this.stopped);
+    }
+    // Venda em voo termina antes do processo sair.
+    await Promise.all(running);
+  }
+
+  private async manageOnce(): Promise<void> {
+    const solUsd = await this.solPriceUsd();
+    if (solUsd === null) {
+      this.log.warn('Sem preço do SOL — gestão pulada (nem venda cega)');
+      return;
+    }
+    await this.managePositions(solUsd, Math.floor(Date.now() / 1000));
+  }
+
+  private async scanLoop(): Promise<void> {
     while (!this.stopped) {
       const started = Date.now();
       try {
-        await this.tick();
+        const nowTs = Math.floor(started / 1000);
+        const solUsd = await this.solPriceUsd();
+        if (solUsd === null) this.log.warn('Sem preço do SOL neste tick — sem novas compras');
+        else await this.scan(solUsd, nowTs);
       } catch (err) {
-        // Um tick que explode não pode matar o processo: a posição aberta
-        // continua lá e o próximo tick é a chance de sair dela.
         this.log.error({ err: (err as Error).message }, 'Tick falhou');
       }
       const elapsed = Date.now() - started;
       const waitMs = Math.max(1000, this.cfg.loop.tickSec * 1000 - elapsed);
       await interruptibleSleep(waitMs, () => this.stopped);
     }
-    this.log.info('Engine parado');
   }
 
+  /** Um ciclo completo em sequência (comando `tick` e testes): gere, depois busca. */
   async tick(nowTs = Math.floor(Date.now() / 1000)): Promise<void> {
     const solUsd = await this.solPriceUsd();
     if (solUsd === null) {
@@ -224,6 +290,10 @@ export class TraderEngine {
       return;
     }
     await this.managePositions(solUsd, nowTs);
+    await this.scan(solUsd, nowTs);
+  }
+
+  private async scan(solUsd: number, nowTs: number): Promise<void> {
     const scan = await this.scanForEntries(solUsd, nowTs);
     this.lastTick = { ts: nowTs, solUsd, ...scan };
 
@@ -262,6 +332,7 @@ export class TraderEngine {
       const price = await this.sources.solPriceUsd();
       if (price !== null && price > 0) {
         kvSet(this.db, LAST_SOL_USD_KEY, String(price));
+        this.lastSolUsd = price;
         return price;
       }
     } catch (err) {
@@ -275,79 +346,145 @@ export class TraderEngine {
   //  Gestão de posições abertas
   // ───────────────────────────────────────────────────────────
 
+  /**
+   * Passagem COMPLETA: preço + dados do indexador (liquidez, volume). É a única
+   * que conta tick sem dado e tick de mercado morto.
+   */
   private async managePositions(solUsd: number, nowTs: number): Promise<void> {
     const open = listOpenPositions(this.db, this.broker.mode);
-    this.openUnrealizedSol = 0;
-    if (open.length === 0) return;
-
-    // Contribuição de cada posição para o PnL não-realizado, consolidada só no
-    // FIM do laço e apenas sobre o que continuar aberto. Somar direto num
-    // acumulador contava DUAS vezes a posição que fechasse durante o próprio
-    // laço: o não-realizado dela ficava no total e o realizado já entrava na
-    // estatística diária — a trava diária disparava com metade do drawdown.
-    const unrealized = new Map<number, number>();
-
-    let snaps: Map<string, PairSnapshot>;
-    try {
-      snaps = await this.sources.pairs(open.map((p) => p.mint));
-    } catch (err) {
-      // Indexador fora do ar ≠ token morto. Não conta como tick "stale" — venda
-      // por falta de dados só quando o indexador responde e o token não está lá.
-      this.log.warn({ err: (err as Error).message }, 'Enriquecimento indisponível neste tick');
+    if (open.length === 0) {
+      this.lastSnaps.clear();
       return;
     }
+    let snaps: Map<string, PairSnapshot> | null = null;
+    try {
+      snaps = await this.sources.pairs(open.map((p) => p.mint));
+      this.lastSnaps = snaps;
+    } catch (err) {
+      // Indexador fora do ar ≠ token morto. Não conta como tick "stale" — venda
+      // por falta de dados só quando o indexador responde e o token não está
+      // lá. O preço executável continua protegendo a posição.
+      this.log.warn({ err: (err as Error).message }, 'Enriquecimento indisponível neste tick');
+    }
+    await Promise.all(await this.reviewPositions(open, snaps, solUsd, nowTs));
+  }
 
-    for (const pos of open) {
-      const snap = snaps.get(pos.mint) ?? null;
+  /**
+   * Passagem RÁPIDA: só o preço executável, lido em lote. Nos 53 trades reais
+   * a permanência mediana foi de 39s e o stop de -12% fechou em média a -23%:
+   * conferir o preço uma vez por tick era chegar depois do tombo.
+   * Devolve as vendas disparadas (sem esperar por elas).
+   */
+  async watchPrices(nowTs = Math.floor(Date.now() / 1000)): Promise<Promise<void>[]> {
+    if (!this.broker.markManySol) return [];
+    const open = listOpenPositions(this.db, this.broker.mode);
+    if (open.length === 0) return [];
+    const solUsd = this.lastSolUsd ?? (await this.solPriceUsd());
+    return solUsd === null ? [] : this.reviewPositions(open, null, solUsd, nowTs);
+  }
 
-      // Marca EXECUTÁVEL: o que uma venda real pagaria agora (quote no
-      // agregador). Na escala de segundos de uma memecoin recém-nascida o
-      // preço de indexador atrasa e mente — visto em produção: "stop loss
-      // -47%" que vendeu com +10% real, "take profit +41%" que devolveu -39%.
-      // Quando a marca existe, TODAS as decisões de saída usam ela; o preço
-      // de tela vira só o fallback (e o modo paper, que não tem agregador,
-      // segue por ele).
-      const markSol = await this.broker.markValueSol(pos.mint, pos.tokensQty).catch(() => null);
-      let effSnap = snap;
+  /**
+   * Marca EXECUTÁVEL de cada posição: o que uma venda real pagaria agora. Na
+   * escala de segundos de uma memecoin o preço de indexador atrasa e mente —
+   * visto em produção: "stop loss -47%" que vendeu com +10% real, "take profit
+   * +41%" que devolveu -39%. A leitura em lote vem primeiro; a cotação uma a
+   * uma no agregador só entra na passagem completa, por limite de requisições.
+   */
+  private async markPositions(open: Position[], full: boolean): Promise<Map<string, number>> {
+    const marks =
+      (await this.broker.markManySol?.(open).catch((err: Error) => {
+        this.log.debug({ err: err.message }, 'Leitura de preço em lote falhou');
+        return null;
+      })) ?? new Map<string, number>();
+    if (full) {
+      await Promise.all(
+        open
+          .filter((pos) => !marks.has(pos.mint))
+          .map(async (pos) => {
+            const sol = await this.broker.markValueSol(pos.mint, pos.tokensQty).catch(() => null);
+            if (sol !== null) marks.set(pos.mint, sol);
+          }),
+      );
+    }
+    return marks;
+  }
 
-      // PnL não-realizado desta posição, ANTES de qualquer `continue`: o tick
-      // de baseline também precisa contar, senão a posição fica um tick
-      // invisível para o circuit breaker. `solReceived` (vendas PARCIAIS já
-      // realizadas) entra na conta — sem ele, uma posição lucrativa que vendeu
-      // metade lia como buraco (custo total contra o valor de metade) e o
-      // buraco fantasma desligava as compras do dia inteiro.
+  /**
+   * Avalia a saída de cada posição. `snaps` null = sem dado do indexador nesta
+   * passagem. Depois de ler as marcas não há nenhum `await` até disparar as
+   * vendas: é isso que deixa as passagens rápida e completa coexistirem sem
+   * uma sobrescrever o pico da outra. Devolve as vendas em andamento.
+   */
+  private async reviewPositions(
+    open: Position[],
+    snaps: Map<string, PairSnapshot> | null,
+    solUsd: number,
+    nowTs: number,
+  ): Promise<Promise<void>[]> {
+    const marks = await this.markPositions(open, snaps !== null);
+    const sells: Promise<void>[] = [];
+
+    for (const seen of open) {
+      // Relê: durante a leitura das marcas a posição pode ter sido vendida, no
+      // todo ou em parte — e a marca é da quantidade antiga.
+      const pos = getPosition(this.db, seen.id);
+      if (!pos || pos.status !== 'open' || pos.tokensQty !== seen.tokensQty) continue;
+      if (this.selling.has(pos.id)) continue;
+
+      const markSol = marks.get(pos.mint) ?? null;
+      const markPriceUsd =
+        markSol !== null && markSol > 0 && pos.tokensQty > 0 && solUsd > 0
+          ? (markSol * solUsd) / pos.tokensQty
+          : null;
+      if (snaps === null && markPriceUsd === null) continue;
+
+      const snap = snaps?.get(pos.mint) ?? null;
+
+      // PnL não-realizado. `solReceived` (vendas PARCIAIS já realizadas) entra
+      // na conta — sem ele, uma posição lucrativa que vendeu metade lia como
+      // buraco (custo total contra o valor de metade) e o buraco fantasma
+      // desligava as compras do dia inteiro.
       const snapPriceSol =
         snap !== null && solUsd > 0 ? (snap.priceUsd * pos.tokensQty) / solUsd : null;
-      const valueSol = markSol !== null && markSol > 0 ? markSol : snapPriceSol;
+      const valueSol = markPriceUsd !== null ? markSol : snapPriceSol;
       if (valueSol !== null) {
-        unrealized.set(pos.id, valueSol + pos.solReceived - pos.solSpent);
+        this.unrealizedById.set(pos.id, valueSol + pos.solReceived - pos.solSpent);
       }
 
-      if (markSol !== null && markSol > 0 && pos.tokensQty > 0 && solUsd > 0) {
-        const markPriceUsd = (markSol * solUsd) / pos.tokensQty;
-        effSnap = effSnap
-          ? { ...effSnap, priceUsd: markPriceUsd }
-          : { ...this.syntheticSnap(pos), priceUsd: markPriceUsd };
+      // Com marca, TODAS as decisões de saída usam ela; o preço de tela é só o
+      // fallback (rede sem leitura direta, como a BSC).
+      let effSnap = snap;
+      let baseline = pos.entryMarkPriceUsd;
+      let peakSeen = pos.peakPriceUsd;
+      if (markPriceUsd !== null) {
+        const base = snap ?? this.lastSnaps.get(pos.mint) ?? this.syntheticSnap(pos);
+        effSnap = repriceSnap(base, markPriceUsd);
+        // Liquidez de uma leitura antiga não prova dreno agora.
+        if (snap === null) effSnap = { ...effSnap, liquidityUsd: null };
 
-        if (pos.entryMarkPriceUsd === null) {
+        if (baseline === null) {
           // Primeira marca pós-compra: vira o BASELINE das saídas. Comparar a
-          // marca com o preço de tela da entrada faria todo trade nascer
-          // "dentro do stop": o custo de entrada (impacto + taxas, 5–10%)
-          // apareceria como queda. O pico também RESETA para a marca — o pico
-          // antigo está em unidades de preço de tela e armaria o trailing num
-          // topo que a posição nunca teve em valor executável.
-          setEntryMarkPrice(this.db, pos.id, markPriceUsd);
-          updateTickState(this.db, pos.id, markPriceUsd, markPriceUsd, 0);
+          // marca com o preço da entrada faria todo trade nascer "dentro do
+          // stop": o pedágio (taxas + impacto) apareceria como queda. Mas o
+          // baseline não desce além do pedágio máximo aceito na compra: uma
+          // queda ANTES da primeira marca é perda de verdade. Sem esse piso, o
+          // stop passava a contar a partir do fundo — parte dos -23% de perda
+          // média com stop de -12%. O pico também recomeça daqui: o antigo
+          // está em unidades de preço de tela e armaria o trailing num topo que
+          // a posição nunca teve em valor executável.
+          const maxToll = this.cfg.execution.maxRoundTripCostPct || DEFAULT_MAX_TOLL_PCT;
+          baseline = Math.max(markPriceUsd, pos.entryPriceUsd * (1 - maxToll / 100));
+          peakSeen = markPriceUsd;
+          setEntryMarkPrice(this.db, pos.id, baseline);
           this.log.info(
             {
               symbol: pos.symbol,
-              entradaTela: pos.entryPriceUsd,
-              baselineExecutavel: markPriceUsd,
+              entrada: pos.entryPriceUsd,
+              baselineExecutavel: baseline,
               custoEntradaPct: Number(((markPriceUsd / pos.entryPriceUsd - 1) * 100).toFixed(1)),
             },
             'Baseline executável definido — saídas passam a medir contra ele',
           );
-          continue;
         }
       }
 
@@ -369,17 +506,11 @@ export class TraderEngine {
         (nowTs - pos.entryTs) / 60 >= exitCfg.deadMinHoldMin &&
         snap.vol5mUsd < exitCfg.deadVolume5mUsd &&
         snap.buys5m + snap.sells5m <= exitCfg.deadTxns5m;
-      const deadTicks = isDead ? pos.deadTicks + 1 : 0;
+      const deadTicks = snaps === null ? pos.deadTicks : isDead ? pos.deadTicks + 1 : 0;
 
       if (tickPrice !== null) {
-        updateTickState(
-          this.db,
-          pos.id,
-          Math.max(pos.peakPriceUsd, tickPrice),
-          tickPrice,
-          0,
-          deadTicks,
-        );
+        const peak = Math.max(peakSeen, tickPrice);
+        updateTickState(this.db, pos.id, peak, tickPrice, 0, deadTicks);
       } else {
         updateTickState(
           this.db,
@@ -392,8 +523,8 @@ export class TraderEngine {
       }
 
       const ctx: ExitContext = {
-        entryPriceUsd: pos.entryMarkPriceUsd ?? pos.entryPriceUsd,
-        peakPriceUsd: Math.max(pos.peakPriceUsd, tickPrice ?? 0),
+        entryPriceUsd: baseline ?? pos.entryPriceUsd,
+        peakPriceUsd: Math.max(peakSeen, tickPrice ?? 0),
         entryLiquidityUsd: pos.entryLiquidityUsd,
         entryTs: pos.entryTs,
         tookProfit: pos.tookProfit,
@@ -402,6 +533,10 @@ export class TraderEngine {
       };
       const decision = evaluateExit(ctx, effSnap, this.cfg.exit, nowTs);
       if (decision.action === 'hold') continue;
+
+      // Posição presa: a passagem rápida não martela uma venda que já falhou 3
+      // vezes — a completa segue tentando a cada tick, em tranches.
+      if (snaps === null && (this.sellFailures.get(pos.id) ?? 0) >= 3) continue;
 
       // Venda sem snapshot (token sumiu do indexador e sem marca). No live o
       // valor de verdade sai da quote do Jupiter. No PAPER, o fill simulado
@@ -414,24 +549,19 @@ export class TraderEngine {
         (this.broker.mode === 'paper'
           ? { ...this.syntheticSnap(pos), priceUsd: 0 }
           : this.syntheticSnap(pos));
-      await this.sellPosition(
-        pos,
-        decision.portionPct,
-        sellSnap,
-        solUsd,
-        decision.reason,
-        nowTs,
-        decision.urgent,
+      sells.push(
+        this.sellPosition(
+          pos,
+          decision.portionPct,
+          sellSnap,
+          solUsd,
+          decision.reason,
+          nowTs,
+          decision.urgent,
+        ),
       );
     }
-
-    // Consolida só o que continua ABERTO: posição fechada durante o laço já
-    // virou PnL realizado na estatística diária e não pode contar de novo aqui.
-    const stillOpen = new Set(listOpenPositions(this.db, this.broker.mode).map((p) => p.id));
-    this.openUnrealizedSol = 0;
-    for (const [id, value] of unrealized) {
-      if (stillOpen.has(id)) this.openUnrealizedSol += value;
-    }
+    return sells;
   }
 
   private syntheticSnap(pos: Position): PairSnapshot {
@@ -481,6 +611,29 @@ export class TraderEngine {
       return;
     }
 
+    // Uma venda por vez por posição: a passagem rápida, a completa e o painel
+    // podem decidir sair ao mesmo tempo.
+    if (this.selling.has(fresh.id)) {
+      this.log.debug({ mint: fresh.mint }, 'Já existe venda em andamento — ignorada');
+      return;
+    }
+    this.selling.add(fresh.id);
+    try {
+      await this.executeSell(fresh, portionPct, snap, solUsd, reason, nowTs, urgent);
+    } finally {
+      this.selling.delete(fresh.id);
+    }
+  }
+
+  private async executeSell(
+    fresh: Position,
+    portionPct: number,
+    snap: PairSnapshot,
+    solUsd: number,
+    reason: string,
+    nowTs: number,
+    urgent: boolean,
+  ): Promise<void> {
     // Watchdog de posição PRESA (visto em produção: venda que nunca executa e
     // a posição assiste ao token derreter): depois de 3 vendas totais falhadas
     // seguidas, escala para TRANCHES de 50% com slippage de emergência — lote
@@ -709,7 +862,7 @@ export class TraderEngine {
         balanceSol: balance,
         openPositions: open.length,
         dailyRealizedPnlSol: daily.realizedPnlSol,
-        openUnrealizedSol: this.openUnrealizedSol,
+        openUnrealizedSol: this.unrealizedSol,
         riskScore: 0,
       },
       this.cfg.sizing,
@@ -721,6 +874,7 @@ export class TraderEngine {
     if (candidates.length === 0) return stats;
 
     const snaps = await this.sources.pairs(candidates.map((c) => c.mint));
+    await this.repriceCandidates(snaps, solUsd);
     const scored: { cand: Candidate; snap: PairSnapshot; entry: EntryResult }[] = [];
     for (const cand of candidates) {
       let snap = snaps.get(cand.mint);
@@ -764,6 +918,39 @@ export class TraderEngine {
       if (bought) stats.bought++;
     }
     return stats;
+  }
+
+  /**
+   * Troca o preço do indexador pelo on-chain ANTES dos gates. Só para quem já
+   * tem volume e DEX aceitos: os demais reprovariam com qualquer preço.
+   */
+  private async repriceCandidates(snaps: Map<string, PairSnapshot>, solUsd: number): Promise<void> {
+    if (!this.sources.spotPrices) return;
+    const g = this.cfg.entry.gates;
+    const mints = [...snaps.values()]
+      .filter(
+        (s) =>
+          s.vol1hUsd >= g.minVolume1hUsd &&
+          (g.allowedDexIds.length === 0 || g.allowedDexIds.includes(s.dexId)),
+      )
+      .map((s) => s.mint);
+    if (mints.length === 0) return;
+    try {
+      for (const [mint, spot] of await this.sources.spotPrices(mints)) {
+        const snap = snaps.get(mint);
+        if (snap) snaps.set(mint, repriceSnap(snap, spotToUsd(snap, spot, solUsd)));
+      }
+    } catch (err) {
+      this.log.warn({ err: (err as Error).message }, 'Preço on-chain falhou — usando o do indexador');
+    }
+  }
+
+  /** Quanto (%) o preço andou desde a aprovação nos gates. null = não deu para medir. */
+  private async entryDriftPct(snap: PairSnapshot, solUsd: number): Promise<number | null> {
+    if (!this.sources.spotPrices || this.cfg.execution.maxEntryDriftPct <= 0) return null;
+    const spot = (await this.sources.spotPrices([snap.mint]).catch(() => null))?.get(snap.mint);
+    if (spot === undefined || !(snap.priceUsd > 0)) return null;
+    return (spotToUsd(snap, spot, solUsd) / snap.priceUsd - 1) * 100;
   }
 
   private async discover(open: Position[], nowTs: number): Promise<Candidate[]> {
@@ -883,7 +1070,7 @@ export class TraderEngine {
     // OHLCV real, se as reprovações teriam dado lucro — calibração vira
     // medição em vez de palpite.
     const decide = (
-      stage: 'comprado' | 'risco' | 'ia' | 'capacidade',
+      stage: 'comprado' | 'risco' | 'ia' | 'capacidade' | 'preco',
       outcome: string,
       ai?: { decision: string; confidence: number },
     ): void => {
@@ -997,7 +1184,7 @@ export class TraderEngine {
         balanceSol: balanceNow,
         openPositions: openNow,
         dailyRealizedPnlSol: dailyPnlSol,
-        openUnrealizedSol: this.openUnrealizedSol,
+        openUnrealizedSol: this.unrealizedSol,
         riskScore: report.score,
       },
       this.cfg.sizing,
@@ -1005,6 +1192,18 @@ export class TraderEngine {
     if (size === null) {
       this.log.debug({ mint: cand.mint }, 'Sem tamanho de posição viável');
       decide('capacidade', 'sem tamanho de posição viável');
+      return false;
+    }
+
+    const drift = await this.entryDriftPct(snap, solUsd);
+    const maxDrift = this.cfg.execution.maxEntryDriftPct;
+    if (drift !== null && Math.abs(drift) > maxDrift) {
+      if (tally) tally['preco'] = (tally['preco'] ?? 0) + 1;
+      this.log.info(
+        { mint: cand.mint, symbol: snap.symbol, variacaoPct: Number(drift.toFixed(1)) },
+        'Preço andou demais durante a análise — compra cancelada',
+      );
+      decide('preco', `preço andou ${drift.toFixed(1)}% durante a análise (máx ${maxDrift}%)`);
       return false;
     }
 
@@ -1161,6 +1360,9 @@ export class TraderEngine {
 
     const pos = getOpenPositionByMint(this.db, this.broker.mode, mint);
     if (!pos) throw new Error(`Nenhuma posição aberta em ${mint} no modo ${this.broker.mode}`);
+    if (this.selling.has(pos.id)) {
+      throw new Error(`Já existe uma venda de ${pos.symbol} em andamento — aguarde a confirmação`);
+    }
 
     const snap = (await this.sources.pairs([mint])).get(mint) ?? this.syntheticSnap(pos);
     await this.sellPosition(pos, portionPct, snap, solUsd, 'manual', nowTs);
