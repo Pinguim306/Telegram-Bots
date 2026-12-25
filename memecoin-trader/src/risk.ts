@@ -99,6 +99,9 @@ export function assessRisk(input: RiskInput, cfg: RiskConfig): RiskReport {
         20,
       );
     }
+    if (onchain.mayhem && cfg.vetoMayhem) {
+      add('mayhem', 'veto', 'Moeda em mayhem mode — o programa muda o preço sem haver trade', 0);
+    }
     if (onchain.token2022 && cfg.vetoToken2022) {
       add('token_2022', 'veto', 'Token-2022 vetado pelo config', 0);
     }

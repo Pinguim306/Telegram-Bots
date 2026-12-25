@@ -17,8 +17,12 @@ import { TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID } from './mint.js';
 
 export const PUMP_PROGRAM_ID = new PublicKey('6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P');
 
-/** Taxa do pump.fun por lado do trade (1%). */
-export const PUMP_FEE_BPS = 100n;
+/**
+ * Taxa do pump.fun por lado do trade: 0,95% do protocolo + 0,30% do criador.
+ * Conferida na conta FeeConfig on-chain (dez/2026). O valor antigo (1%)
+ * subestimava o custo de ida e volta em meio ponto.
+ */
+export const PUMP_FEE_BPS = 125n;
 
 export interface CurveState {
   virtualTokenReserves: bigint;
@@ -27,7 +31,19 @@ export interface CurveState {
   realSolReserves: bigint;
   /** true = curve completou (graduou) — não se negocia mais nela. */
   complete: boolean;
+  /**
+   * Moeda em "mayhem mode": o programa mexe nas reservas virtuais sem trade
+   * nenhum, então x·y=k NÃO vale e o preço pode cair 90% sem ninguém vender.
+   */
+  mayhem: boolean;
+  /**
+   * false = curve pareada com outro token (USDC, outra moeda do pump.fun). As
+   * "reservas de SOL" estão em outra unidade e não podem virar preço em SOL.
+   */
+  solQuoted: boolean;
 }
+
+const WSOL_MINT = 'So11111111111111111111111111111111111111112';
 
 /** Endereço (PDA) da conta da bonding curve de um mint. */
 export function curveAddress(mint: string): PublicKey {
@@ -41,7 +57,9 @@ export function curveAddress(mint: string): PublicKey {
 /**
  * Layout da conta (Anchor): discriminator(8) + virtualTokenReserves(u64) +
  * virtualSolReserves(u64) + realTokenReserves(u64) + realSolReserves(u64) +
- * tokenTotalSupply(u64) + complete(u8). Exportado para teste.
+ * tokenTotalSupply(u64) + complete(u8) + creator(32) + mayhem(u8) +
+ * cashback(u8) + quoteMint(32). Contas antigas são mais curtas: o que falta
+ * vale false / SOL. Exportado para teste.
  */
 export function parseCurveAccount(data: Buffer): CurveState | null {
   if (data.length < 8 + 8 * 5 + 1) return null;
@@ -51,7 +69,14 @@ export function parseCurveAccount(data: Buffer): CurveState | null {
     realTokenReserves: data.readBigUInt64LE(24),
     realSolReserves: data.readBigUInt64LE(32),
     complete: data.readUInt8(48) !== 0,
+    mayhem: data.length > 81 && data.readUInt8(81) !== 0,
+    solQuoted: data.length < 115 || isSolQuote(data.subarray(83, 115)),
   };
+}
+
+function isSolQuote(key: Buffer): boolean {
+  const quote = new PublicKey(key);
+  return quote.equals(PublicKey.default) || quote.toBase58() === WSOL_MINT;
 }
 
 const ATA_PROGRAM_ID = new PublicKey('ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL');
@@ -111,7 +136,7 @@ export function curveBuyTokensOut(curve: CurveState, solLamports: bigint): bigin
  *
  * Fato matemático (aprendido em teste): em x·y=k o impacto da ida e da volta
  * se CANCELAM — o round-trip imediato devolve o que entrou menos as duas
- * taxas (~2%), independente do tamanho. O que esta função pega, então, não é
+ * taxas (~2,5%), independente do tamanho. O que esta função pega, então, não é
  * "impacto": é PATOLOGIA — curve drenada (realSolReserves não cobre a venda),
  * curve completa, ou estado ilegível. As perdas grandes reais vêm do fluxo
  * dos OUTROS entre a compra e a venda — contra isso o que protege é o gate de

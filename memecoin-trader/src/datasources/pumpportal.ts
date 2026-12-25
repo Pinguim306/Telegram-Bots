@@ -60,7 +60,8 @@ export class CandidateBuffer {
   constructor(
     private readonly watchWindowMin: number,
     private readonly incubationMin: number,
-    private readonly maxEntries = 2000,
+    // ~30 mints/min × janela de 90 min = 2.700; com 2.000 a janela era cortada.
+    private readonly maxEntries = 4000,
     private readonly now: () => number = () => Date.now(),
   ) {}
 

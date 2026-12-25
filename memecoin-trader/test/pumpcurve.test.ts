@@ -15,13 +15,15 @@ function freshCurve(overrides: Partial<CurveState> = {}): CurveState {
     realTokenReserves: 793_100_000_000_000n,
     realSolReserves: 2_000_000_000n,
     complete: false,
+    mayhem: false,
+    solQuoted: true,
     ...overrides,
   };
 }
 
 describe('matemática da bonding curve', () => {
-  it('round-trip pequeno custa ~2% (as duas taxas) + impacto pequeno', () => {
-    // 0,05 SOL numa curve de 30 SOL virtuais: impacto ~0,3%, taxas 2%.
+  it('round-trip pequeno custa ~2,5% (as duas taxas) + impacto pequeno', () => {
+    // 0,05 SOL numa curve de 30 SOL virtuais: impacto ~0,3%, taxas 2,5%.
     const cost = curveRoundTripCostPct(freshCurve(), 50_000_000n);
     expect(cost).toBeGreaterThan(1.9);
     expect(cost).toBeLessThan(3.5);
@@ -34,8 +36,8 @@ describe('matemática da bonding curve', () => {
     // gate de idade + teto de posição, não por matemática de curve.
     const small = curveRoundTripCostPct(freshCurve(), 50_000_000n); // 0,05 SOL
     const big = curveRoundTripCostPct(freshCurve(), 3_000_000_000n); // 3 SOL
-    expect(small).toBeCloseTo(2, 0);
-    expect(big).toBeCloseTo(2, 0);
+    expect(small).toBeCloseTo(2.48, 1);
+    expect(big).toBeCloseTo(2.48, 1);
   });
 
   it('a venda nunca paga mais SOL do que a curve realmente tem', () => {

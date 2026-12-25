@@ -144,6 +144,12 @@ const riskSchema = z.object({
   vetoMintAuthority: z.boolean(),
   vetoFreezeAuthority: z.boolean(),
   vetoToken2022: z.boolean(),
+  /**
+   * Moedas do pump.fun em "mayhem mode" (~30% dos lançamentos em dez/2026): o
+   * programa mexe no preço sem trade nenhum. Medido: em 31 de 31 o produto
+   * x·y=k não se mantém; nas normais, em 74 de 74 se mantém.
+   */
+  vetoMayhem: z.boolean().default(true),
   vetoRugcheckDanger: z.boolean(),
   /** true = sem relatório do RugCheck o token é rejeitado. */
   requireRugcheck: z.boolean(),
@@ -219,6 +225,12 @@ const exitSchema = z.object({
   trailingActivatePct: z.number().min(0),
   trailingStopPct: z.number().min(1).max(100),
   maxHoldMin: z.number().min(1),
+  /**
+   * Segundos entre as checagens de PREÇO das posições abertas. Roda separado da
+   * busca de tokens: antes o stop só era conferido uma vez por tick, e esperava
+   * a análise de risco e a IA dos candidatos terminarem.
+   */
+  pollSec: z.number().min(1).max(60).default(3),
   /** Liquidez atual abaixo desta % da liquidez de entrada = rug em andamento, sai. */
   liquidityDrainPct: z.number().min(1).max(100),
   /** Ticks seguidos sem dado de preço até desistir e vender. */
@@ -269,6 +281,26 @@ const executionSchema = z.object({
    * uma compra de 0,5 SOL nesta via, sem nenhuma checagem.
    */
   fallbackMaxPositionSol: z.number().min(0).default(0.1),
+  /**
+   * Quanto (%) o preço pode andar, para cima ou para baixo, entre a aprovação
+   * nos gates e a compra. Risco + IA levam de segundos a meio minuto; comprar
+   * um preço que já não existe é comprar outro trade. Só onde o preço é lido
+   * on-chain (pump.fun). 0 = desligado.
+   */
+  maxEntryDriftPct: z.number().min(0).default(8),
+  /**
+   * Fecha a conta de token vazia depois de vender tudo e recupera o aluguel
+   * (~0,002 SOL por token — 1,1% do volume girado nos 53 trades reais).
+   */
+  reclaimRent: z.boolean().default(true),
+  /**
+   * Taxa de prioridade das ordens via PumpPortal, que cobra o valor cheio em vez
+   * de um teto. Usar maxPriorityFeeLamports (0,002 SOL) numa posição de 0,1 SOL
+   * custava 2% por lado. A saída urgente continua usando o teto.
+   */
+  fallbackPriorityFeeLamports: z.number().int().min(0).default(400_000),
+  /** Taxa de rede + prioridade por ordem no paper (medido no live: 0,0002 SOL). */
+  paperTxFeeSol: z.number().min(0).default(0.0002),
   /** Slippage da compra via fallback — a de emergência (15%) é só para SAÍDA. */
   fallbackBuySlippageBps: z.number().int().min(10).max(10000).default(500),
 });
