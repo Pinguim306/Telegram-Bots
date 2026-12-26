@@ -263,6 +263,51 @@ describe('TraderEngine', () => {
     expect(savedSnap.priceUsd).toBe(snap().priceUsd);
   });
 
+  describe('post do X recente', () => {
+    /** Um tick com o token graduado (ou na curve) e a leitura do post simulada. */
+    const run = async (read: () => Promise<{ ageMin: number | null } | null>, opts: { curve?: boolean; uri?: string; minPostAgeMin?: number } = {}) => {
+      const reads: string[] = [];
+      const sources = fakeSources({ snap: snap(opts.curve ? { dexId: 'pumpfun', liquidityUsd: null } : {}) });
+      sources.linkedPost = async (uri) => {
+        reads.push(uri);
+        return read();
+      };
+      const chain = new FakeChain();
+      const uri = 'uri' in opts ? opts.uri : 'https://exemplo.com/m.json';
+      chain.getOnchainTokenInfo = async () => ({ ...(await new FakeChain().getOnchainTokenInfo())!, ...(uri ? { metadataUri: uri } : {}) });
+      const config = { ...cfg, risk: { ...cfg.risk, minPostAgeMin: opts.minPostAgeMin ?? cfg.risk.minPostAgeMin } };
+      const engine = new TraderEngine(config, db, new PaperBroker(db, cfg.execution, cfg.sizing), chain, sources, log);
+      await engine.tick(T0);
+      return { reads, bought: listOpenPositions(db, 'paper').length, outcome: listDecisions(db, 'paper', 0)[0]?.outcome ?? '' };
+    };
+
+    it('recusa token graduado e grava o motivo', async () => {
+      const r = await run(async () => ({ ageMin: 23 }));
+      expect(r).toMatchObject({ bought: 0, reads: ['https://exemplo.com/m.json'] });
+      expect(r.outcome).toContain('vetado: Post do X com só 23 min');
+    });
+
+    it('compra quando o post é antigo', async () => {
+      expect((await run(async () => ({ ageMin: 300 }))).bought).toBe(1);
+    });
+
+    it('não se aplica na bonding curve, onde não foi medido', async () => {
+      expect(await run(async () => ({ ageMin: 23 }), { curve: true })).toMatchObject({ bought: 1, reads: [] });
+    });
+
+    it('desligado no config, nem lê o metadado', async () => {
+      expect(await run(async () => ({ ageMin: 23 }), { minPostAgeMin: 0 })).toMatchObject({ bought: 1, reads: [] });
+    });
+
+    it('leitura que falha não trava a compra', async () => {
+      expect((await run(async () => Promise.reject(new Error('fora do ar')))).bought).toBe(1);
+    });
+
+    it('token sem metadado na rede não chama a leitura', async () => {
+      expect(await run(async () => ({ ageMin: 23 }), { uri: undefined })).toMatchObject({ bought: 1, reads: [] });
+    });
+  });
+
   it('token que some do indexador: sai após N ticks e o paper contabiliza PERDA TOTAL', async () => {
     const state = { snap: snap() as PairSnapshot | null };
     const broker = new PaperBroker(db, cfg.execution, cfg.sizing);

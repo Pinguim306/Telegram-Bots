@@ -209,6 +209,29 @@ export async function readSocial(
   return { ...empty, ...parseX(link.kind, raw, createdTs) };
 }
 
+/** Post do X para o qual o token aponta. */
+export interface LinkedPost {
+  /** Minutos desde a publicação. null = o token não aponta para post nenhum. */
+  ageMin: number | null;
+}
+
+/**
+ * Data de publicação (segundos) embutida no ID do post. Dispensa consultar o X,
+ * então funciona com o espelho fora do ar e com post apagado. Conferida em 504
+ * posts: só difere quando o link é de um repost, e aí vale a data do repost.
+ */
+export function postTimestamp(id: string): number {
+  return (Number(BigInt(id) >> 22n) + 1_288_834_974_657) / 1000;
+}
+
+/** null = metadado fora do ar ou ilegível: não dá para saber se há post. */
+export async function readLinkedPost(uri: string, nowTs = Date.now() / 1000): Promise<LinkedPost | null> {
+  const meta = await fetchTokenMetadata(uri);
+  if (!meta) return null;
+  const link = classifyLinks(meta);
+  return { ageMin: link.kind === 'post' ? (nowTs - postTimestamp(link.id!)) / 60 : null };
+}
+
 /** Exportada para teste: a resposta é de terceiro e o formato pode mudar. */
 export function parseX(kind: 'post' | 'perfil', raw: unknown, createdTs: number): Partial<SocialInfo> {
   const post = kind === 'post' ? postSchema.safeParse(raw).data?.tweet : undefined;

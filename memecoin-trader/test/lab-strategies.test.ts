@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { SocialInfo } from '../src/lab/social.js';
+import type { SocialInfo } from '../src/datasources/social.js';
 import { STRATEGIES, type Strategy } from '../src/lab/strategies.js';
 import type { Features } from '../src/lab/token.js';
 import { VirtualPosition } from '../src/lab/virtual.js';

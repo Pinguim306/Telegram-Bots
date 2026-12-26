@@ -42,6 +42,7 @@ import {
 import { fetchGoPlusSecurity } from './datasources/goplus.js';
 import { PumpPortalFeed } from './datasources/pumpportal.js';
 import { fetchRugcheck } from './datasources/rugcheck.js';
+import { readLinkedPost } from './datasources/social.js';
 import { cachedSource, TraderEngine, type Sources } from './engine.js';
 import { buildReport, runLab } from './lab/run.js';
 import { MIN_DAYS, MIN_TRADES } from './lab/report.js';
@@ -212,6 +213,7 @@ function buildSources(
       return price;
     },
     ...(pricer ? { spotPrices: (mints: string[]) => pricer.spotPrices(mints) } : {}),
+    ...(chain === 'solana' ? { linkedPost: (uri: string) => readLinkedPost(uri) } : {}),
   };
 }
 
@@ -863,6 +865,9 @@ async function cmdDoctor(): Promise<void> {
       : null;
     if (linkage) ok('histórico das carteiras', `${linkage.checkedWallets} checadas`);
     else bad('histórico das carteiras', 'o RPC não devolveu o histórico das maiores carteiras');
+    const post = info?.metadataUri ? await readLinkedPost(info.metadataUri) : null;
+    if (post) ok('link do X', post.ageMin === null ? 'metadado lido, sem post' : 'metadado e post lidos');
+    else console.log('  ~ link do X: metadado do token de exemplo não abriu — sem ele o veto de post recente não age');
   }
 
   console.log('\nFontes de dados:');

@@ -1,5 +1,6 @@
 import type { LinkageReport } from './chains/solana/linkage.js';
 import type { RiskConfig } from './config.js';
+import type { LinkedPost } from './datasources/social.js';
 import type { HolderStats, OnchainTokenInfo, RugcheckSummary } from './types.js';
 
 /**
@@ -32,6 +33,11 @@ export interface RiskInput {
    * undefined = não se aplica ou desligada; null = tentou e não conseguiu ler.
    */
   linkage?: LinkageReport | null;
+  /**
+   * Post do X ligado ao token (só lido depois de graduar).
+   * undefined = não se aplica ou desligado; null = tentou e não conseguiu ler.
+   */
+  post?: LinkedPost | null;
 }
 
 export interface RiskFlag {
@@ -227,6 +233,16 @@ export function assessRisk(input: RiskInput, cfg: RiskConfig): RiskReport {
   const holderCount = (rug.available ? rug.holderCount : null) ?? input.holders?.holderCount ?? null;
   if (holderCount !== null && holderCount < cfg.minHolderCount) {
     add('few_holders', 'medium', `Só ${holderCount} holders`, 12);
+  }
+
+  // ── post do X ───────────────────────────────────────────────
+  if (input.post === null) {
+    // Só aviso, sem pontos: metadado fora do ar é comum e não foi medido como
+    // sinal ruim. Fica visível porque, nesse caso, o veto não protegeu nada.
+    add('post_missing', 'low', 'Não consegui ler o link do token — idade do post do X desconhecida', 0);
+  } else if (input.post && input.post.ageMin !== null && input.post.ageMin < cfg.minPostAgeMin) {
+    const age = Math.max(0, Math.floor(input.post.ageMin));
+    add('fresh_post', 'veto', `Post do X com só ${age} min (mínimo ${cfg.minPostAgeMin})`, 0);
   }
 
   // ── RugCheck ────────────────────────────────────────────────
