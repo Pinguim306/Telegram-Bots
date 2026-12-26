@@ -789,6 +789,27 @@ async function cmdDoctor(): Promise<void> {
     bad('RPC', (err as Error).message);
   }
 
+  // Holders e carteiras do topo: dependem de consultas que muitos RPCs bloqueiam.
+  // Sem esta checagem a falha só aparecia como 8 pontos no score de risco.
+  if (chain) {
+    const PUMP_SAMPLE = 'FgAEiqzAmTpL75VAwazrRQbUmet2GyKTL2P37H6ppump';
+    const info = await chain.getOnchainTokenInfo(PUMP_SAMPLE).catch(() => null);
+    const vault = info ? chain.structuralAccounts(PUMP_SAMPLE, info, true) : [];
+    const holders = info ? await chain.getTopHolders(PUMP_SAMPLE, info, vault).catch(() => null) : null;
+    if (holders) ok('holders', `${holders.holderCount ?? '20 maiores'} lidos`);
+    else bad('holders', 'o RPC não lista os holders — o bot não vai comprar nada na bonding curve');
+    const linkage = info
+      ? await chain
+          .getHolderLinkage(PUMP_SAMPLE, info, vault, {
+            topN: cfg.risk.linkageTopN,
+            slotTolerance: cfg.risk.linkageSlotTolerance,
+          })
+          .catch(() => null)
+      : null;
+    if (linkage) ok('histórico das carteiras', `${linkage.checkedWallets} checadas`);
+    else bad('histórico das carteiras', 'o RPC não devolveu o histórico das maiores carteiras');
+  }
+
   console.log('\nFontes de dados:');
   // BONK: token estabelecido — se as fontes não acham nem ele, estão fora do ar.
   const BONK = 'DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263';

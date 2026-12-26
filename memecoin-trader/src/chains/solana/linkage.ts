@@ -1,4 +1,5 @@
-import { PublicKey, type Connection } from '@solana/web3.js';
+import type { HolderAccount } from './holders.js';
+import { MAX_TX_VERSION, type RpcCall } from './rpc.js';
 
 /**
  * Ligação entre as carteiras que holdam um token — o detector de BUNDLE.
@@ -8,7 +9,7 @@ import { PublicKey, type Connection } from '@solana/web3.js';
  * bloco ou foram fundadas pela MESMA carteira-mãe, é um sniper só, fatiado.
  * Era exatamente o perfil dos tokens que mais custaram nos trades analisados.
  *
- * Dois sinais, ambos bounded em custo de RPC:
+ * Três sinais, todos bounded em custo de RPC:
  *
  *  1. MESMO BLOCO: a conta de token de um holder nasce na primeira compra —
  *     o slot da transação mais ANTIGA dela diz quando o holder entrou.
@@ -18,18 +19,23 @@ import { PublicKey, type Connection } from '@solana/web3.js';
  *     transação mais antiga = carteira-mãe. Vários holders com a mesma mãe
  *     = cluster.
  *
- * Fail-open por desenho: qualquer falha vira null e o risco pontua "dado
- * indisponível" de leve — a análise nunca derruba o tick.
+ *  3. CARTEIRA DESCARTÁVEL: dono com menos de HISTORY_LIMIT transações na vida
+ *     inteira. Em 71 lançamentos gravados, os que tinham 3 ou mais entre os 10
+ *     maiores compradores iniciais renderam -34% por trade, contra -14% nos
+ *     demais. É indício, não prova: amostra de uma noite só.
+ *
+ * Falha nunca derruba o tick, mas também nunca passa por "limpo": se boa parte
+ * das carteiras não respondeu, o resultado é null e o risco pontua a ausência.
  */
 
 export interface LinkageReport {
-  /** Quantas carteiras do topo foram efetivamente checadas. */
+  /** Quantas carteiras do topo tiveram o histórico lido de fato. */
   checkedWallets: number;
   /** Maior nº de carteiras cuja PRIMEIRA compra caiu no mesmo slot (±tolerância). */
   sameSlotCluster: number;
   /** Maior nº de carteiras fundadas pela mesma carteira-mãe. */
   sharedFunderCluster: number;
-  /** Carteiras com histórico curto (recém-criadas) entre as checadas. */
+  /** Carteiras descartáveis (menos de HISTORY_LIMIT transações) entre as checadas. */
   freshWallets: number;
 }
 
@@ -78,7 +84,9 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
  * Carteira antiga (histórico >= limite) fica fora dos dois sinais: não dá para
  * saber a origem sem paginar o histórico inteiro, e ela não é o perfil-alvo.
  */
-const HISTORY_LIMIT = 25;
+export const HISTORY_LIMIT = 25;
+/** Abaixo desta fração de históricos lidos, a análise não vale como resposta. */
+const MIN_COVERAGE = 0.7;
 
 export interface LinkageOptions {
   /** Quantas contas do topo checar (teto de custo de RPC). */
@@ -87,70 +95,77 @@ export interface LinkageOptions {
   slotTolerance: number;
 }
 
+interface SignatureInfo {
+  signature: string;
+  slot: number;
+}
+
+interface FunderTx {
+  transaction: { message: { accountKeys: { pubkey: string }[] } };
+}
+
 /**
- * Analisa a ligação entre os maiores holders de um mint.
- * `excludeAccounts` = contas estruturais (vault da curve), fora da análise.
+ * Analisa a ligação entre os maiores holders. `holders` vem ordenado do maior
+ * para o menor e já sem as contas estruturais (vault da curve).
  */
 export async function analyzeHolderLinkage(
-  conn: Connection,
-  mint: string,
-  excludeAccounts: string[],
+  rpc: RpcCall,
+  holders: HolderAccount[],
   opts: LinkageOptions,
 ): Promise<LinkageReport | null> {
-  try {
-    const largest = await conn.getTokenLargestAccounts(new PublicKey(mint));
-    const exclude = new Set(excludeAccounts);
-    const tokenAccounts = largest.value
-      .filter((a) => !exclude.has(a.address.toBase58()) && a.uiAmount !== null && a.uiAmount > 0)
-      .slice(0, opts.topN)
-      .map((a) => a.address);
-    if (tokenAccounts.length < 3) return null; // pouco a ligar
+  const top = holders.slice(0, opts.topN);
+  if (top.length < 3) return null; // pouco a ligar
 
-    // Donos das contas de token (1 chamada para todas).
-    const parsed = await conn.getMultipleParsedAccounts(tokenAccounts);
-    const owners = parsed.value.map((acc) => {
-      const info = (acc?.data as { parsed?: { info?: { owner?: string } } })?.parsed?.info;
-      return typeof info?.owner === 'string' ? info.owner : null;
-    });
+  // undefined = o RPC não respondeu; lista vazia = respondeu que não há histórico.
+  const history = (address: string): Promise<SignatureInfo[] | undefined> =>
+    rpc<SignatureInfo[]>('getSignaturesForAddress', [address, { limit: HISTORY_LIMIT }]).then(
+      (sigs) => sigs ?? undefined,
+      () => undefined,
+    );
+  /** Histórico cheio = conta antiga demais para saber qual foi a primeira. */
+  const oldest = (sigs: SignatureInfo[] | undefined): SignatureInfo | null =>
+    sigs && sigs.length > 0 && sigs.length < HISTORY_LIMIT ? sigs[sigs.length - 1]! : null;
 
-    // Sinal 1: slot da PRIMEIRA aquisição de cada conta de token.
-    const firstSlots = await mapLimit(tokenAccounts, 4, async (account) => {
-      const sigs = await conn.getSignaturesForAddress(account, { limit: HISTORY_LIMIT });
-      // Histórico cheio = conta antiga demais para afirmar qual foi a primeira.
-      if (sigs.length === 0 || sigs.length >= HISTORY_LIMIT) return null;
-      return sigs[sigs.length - 1]!.slot;
-    });
+  // Sinal 1: slot da PRIMEIRA aquisição de cada conta de token.
+  const accountHistories = await mapLimit(top, 5, (h) => history(h.address));
 
-    // Sinal 2: quem PAGOU a primeira transação de cada dono (carteira-mãe).
-    const uniqueOwners = [...new Set(owners.filter((o): o is string => o !== null))];
-    let freshWallets = 0;
-    const funders = await mapLimit(uniqueOwners, 4, async (owner) => {
-      const ownerPk = new PublicKey(owner);
-      const sigs = await conn.getSignaturesForAddress(ownerPk, { limit: HISTORY_LIMIT });
-      if (sigs.length === 0 || sigs.length >= HISTORY_LIMIT) return null; // carteira antiga
-      freshWallets++;
-      const oldest = sigs[sigs.length - 1]!;
-      const tx = await conn.getParsedTransaction(oldest.signature, {
-        maxSupportedTransactionVersion: 0,
-      });
-      const keys = tx?.transaction.message.accountKeys;
-      if (!keys || keys.length === 0) return null;
-      const feePayer = keys[0]!.pubkey.toBase58();
-      // A própria carteira pagando a primeira tx = auto-fundada por fora (CEX
-      // etc.) — sem mãe rastreável por este caminho.
-      return feePayer !== owner ? feePayer : null;
-    });
+  // Sinais 2 e 3: quem PAGOU a primeira transação de cada dono (carteira-mãe),
+  // e quantos donos quase não têm histórico.
+  const owners = [...new Set(top.map((h) => h.owner))];
+  const ownerHistories = await mapLimit(owners, 5, history);
+  const funders = await mapLimit(owners, 5, async (owner) => {
+    const first = oldest(ownerHistories[owners.indexOf(owner)]);
+    if (!first) return null;
+    const tx = await rpc<FunderTx>('getTransaction', [
+      first.signature,
+      {
+        encoding: 'jsonParsed',
+        commitment: 'confirmed',
+        maxSupportedTransactionVersion: MAX_TX_VERSION,
+      },
+    ]).catch(() => null);
+    const feePayer = tx?.transaction.message.accountKeys[0]?.pubkey ?? null;
+    // A própria carteira pagando a primeira tx = auto-fundada por fora (CEX
+    // etc.) — sem mãe rastreável por este caminho.
+    return feePayer !== owner ? feePayer : null;
+  });
 
-    return {
-      checkedWallets: tokenAccounts.length,
-      sameSlotCluster: maxCluster(
-        firstSlots.filter((s): s is number => s !== null),
-        opts.slotTolerance,
-      ),
-      sharedFunderCluster: maxSharedCount(funders),
-      freshWallets,
-    };
-  } catch {
+  const answered = (list: (SignatureInfo[] | undefined)[]): number =>
+    list.filter((sigs) => sigs !== undefined).length;
+  if (
+    answered(accountHistories) < top.length * MIN_COVERAGE ||
+    answered(ownerHistories) < owners.length * MIN_COVERAGE
+  ) {
     return null;
   }
+
+  return {
+    checkedWallets: answered(ownerHistories),
+    sameSlotCluster: maxCluster(
+      accountHistories.flatMap((sigs) => oldest(sigs)?.slot ?? []),
+      opts.slotTolerance,
+    ),
+    sharedFunderCluster: maxSharedCount(funders),
+    freshWallets: ownerHistories.filter((sigs) => oldest(sigs) !== null).length,
+  };
 }

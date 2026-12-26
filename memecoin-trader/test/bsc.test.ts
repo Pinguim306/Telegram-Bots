@@ -429,9 +429,9 @@ describe('análise de distribuição na BSC (ponta a ponta)', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('na Solana o mesmo caso só pontua — lá a distribuição vem do RPC e faltar é raro', () => {
+  it('na Solana vale a mesma regra: sem distribuição conhecida, não compra', () => {
     const cfg = loadTraderConfig(configPathForChain('solana')).risk;
-    expect(cfg.requireHolderDistribution).toBe(false);
+    expect(cfg.requireHolderDistribution).toBe(true);
     const report = assessRisk(
       {
         onchain: {
@@ -451,6 +451,6 @@ describe('análise de distribuição na BSC (ponta a ponta)', () => {
       { ...cfg, requireRugcheck: false },
     );
     expect(report.flags.some((f) => f.id === 'curve_holders_missing')).toBe(true);
-    expect(report.verdict).not.toBe('vetoed');
+    expect(report.verdict).toBe('vetoed');
   });
 });

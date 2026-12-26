@@ -273,6 +273,7 @@ export interface ChainAdapter {
    */
   getHolderLinkage?(
     mint: string,
+    info: OnchainTokenInfo,
     excludeAccounts: string[],
     opts: { topN: number; slotTolerance: number },
   ): Promise<import('./chains/solana/linkage.js').LinkageReport | null>;

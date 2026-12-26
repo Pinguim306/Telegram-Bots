@@ -202,6 +202,19 @@ const GATES = {
 const STAGES = {
   comprado: 'Comprado', risco: 'Risco', ia: 'IA', capacidade: 'Sem vaga/saldo', preco: 'Preço andou',
 };
+function walletSummary(a) {
+  if (!a) return '—';
+  const out = [];
+  if (a.holders) out.push('top 10 com ' + Math.round(a.holders.top10Pct) + '%');
+  const l = a.linkage;
+  if (l) {
+    out.push(l.freshWallets + ' de ' + l.checkedWallets + ' descartáveis');
+    // Grupo de 1 não é grupo: só aparece quando há ligação de fato.
+    if (l.sameSlotCluster > 1) out.push(l.sameSlotCluster + ' no mesmo bloco');
+    if (l.sharedFunderCluster > 1) out.push(l.sharedFunderCluster + ' com a mesma carteira-mãe');
+  }
+  return out.length ? out.join(' · ') : 'sem dados';
+}
 const signed = (v, d) => (v >= 0 ? '+' : '') + Number(v).toFixed(d);
 
 function renderStats(s) {
@@ -273,12 +286,13 @@ async function refresh() {
   }
 
   renderStats(o.stats);
-  renderTable($('decisionTable'), ['Hora', 'Token', 'Mint', 'Sinal', 'Decisão', 'Motivo'],
+  renderTable($('decisionTable'), ['Hora', 'Token', 'Mint', 'Sinal', 'Maiores carteiras', 'Decisão', 'Motivo'],
     (o.decisions || []).map((d) => (r) => {
       cell(r, new Date(d.ts * 1000).toLocaleTimeString('pt-BR'), 'dim');
       cell(r, d.symbol);
       cell(r, shortMint(d.mint), 'dim');
       cell(r, d.entryScore);
+      cell(r, walletSummary(d.analysis), 'dim wrapcell');
       cell(r, STAGES[d.stage] || d.stage, d.stage === 'comprado' ? 'pos' : '');
       cell(r, d.outcome, 'dim wrapcell');
     }));

@@ -88,6 +88,16 @@ function readBody(req: http.IncomingMessage): Promise<unknown> {
   });
 }
 
+/** Resumo dos holders gravado na decisão. null = decisão antiga ou ilegível. */
+function parseAnalysis(json: string | null): unknown {
+  if (json === null) return null;
+  try {
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
 function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
@@ -149,6 +159,7 @@ export function createDashboardServer(deps: DashboardDeps): http.Server {
             stage: d.stage,
             outcome: d.outcome,
             entryScore: d.entryScore,
+            analysis: parseAnalysis(d.analysisJson),
           })),
         open: open.map((p) => ({
           id: p.id,

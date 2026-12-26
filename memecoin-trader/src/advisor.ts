@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import { z } from 'zod';
+import type { LinkageReport } from './chains/solana/linkage.js';
 import type { TraderConfig } from './config.js';
 import type { Logger } from './log.js';
 import type { RiskReport } from './risk.js';
@@ -41,6 +42,7 @@ export interface AdvisorInput {
   holderCount: number | null;
   top10Pct: number | null;
   lpLockedPct: number | null;
+  linkage?: LinkageReport | null;
   curve: boolean;
 }
 
@@ -135,6 +137,9 @@ export function buildBrief(input: AdvisorInput): string {
         ? `${input.top10Pct}${input.curve ? ' (% do circulante, vault da curve excluído)' : ''}`
         : 'desconhecido',
     lpLockedPct: input.lpLockedPct ?? 'desconhecido',
+    carteirasDoTopo: input.linkage
+      ? `${input.linkage.checkedWallets} checadas: ${input.linkage.freshWallets} descartáveis, ${input.linkage.sameSlotCluster} no mesmo bloco, ${input.linkage.sharedFunderCluster} com a mesma carteira-mãe`
+      : 'desconhecido',
   };
   return Object.entries(lines)
     .map(([k, v]) => `${k}: ${v}`)

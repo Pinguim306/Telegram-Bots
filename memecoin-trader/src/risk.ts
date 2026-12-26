@@ -28,8 +28,8 @@ export interface RiskInput {
    */
   curve?: boolean;
   /**
-   * Ligação entre as carteiras do topo (só coletada na curve). null =
-   * indisponível/desligada — fail-open: as demais defesas seguem valendo.
+   * Ligação entre as carteiras do topo (só coletada na curve).
+   * undefined = não se aplica ou desligada; null = tentou e não conseguiu ler.
    */
   linkage?: LinkageReport | null;
 }
@@ -156,8 +156,21 @@ export function assessRisk(input: RiskInput, cfg: RiskConfig): RiskReport {
     // LIGAÇÃO entre carteiras: dez carteiras "diferentes" com 8% cada parecem
     // distribuição saudável — até se ver que compraram no mesmo bloco ou que
     // saíram da mesma carteira-mãe. É um sniper só, fatiado.
-    const l = input.linkage ?? null;
-    if (l) {
+    const l = input.linkage;
+    if (l === null) {
+      // Visível de propósito: esta análise passou meses falhando em silêncio
+      // (transações v1 que o web3.js não lê) e ninguém tinha como notar.
+      add('linkage_missing', 'medium', 'Não consegui ler o histórico das carteiras do topo', 10);
+    } else if (l) {
+      if (l.freshWallets > cfg.maxFreshWallets) {
+        const points = Math.min(50, 41 + 3 * (l.freshWallets - cfg.maxFreshWallets));
+        add(
+          'fresh_wallets',
+          'high',
+          `${l.freshWallets} das ${l.checkedWallets} maiores carteiras são descartáveis (quase sem histórico)`,
+          points,
+        );
+      }
       if (l.sameSlotCluster > cfg.maxSameSlotCluster) {
         // Base acima do maxScore default (40): bundle CONFIRMADO rejeita
         // sozinho — não é um "sinal a acumular", é o padrão que mais custou.

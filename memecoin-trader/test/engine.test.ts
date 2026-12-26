@@ -254,7 +254,9 @@ describe('TraderEngine', () => {
     const decisions = listDecisions(db, 'paper', 0);
     expect(decisions).toHaveLength(1);
     expect(decisions[0]!.stage).toBe('risco');
-    expect(decisions[0]!.outcome).toContain('rugcheck_danger');
+    expect(decisions[0]!.outcome).toContain('vetado: RugCheck danger');
+    // Holders e carteiras vão junto: sem eles não dá para conferir o filtro depois.
+    expect(JSON.parse(decisions[0]!.analysisJson!)).toHaveProperty('holders.top10Pct');
     expect(decisions[0]!.configHash).toHaveLength(8);
     const savedSnap = JSON.parse(decisions[0]!.snapshotJson) as PairSnapshot;
     expect(savedSnap.pairAddress).toBe(snap().pairAddress);

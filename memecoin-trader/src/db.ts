@@ -153,6 +153,9 @@ function migrate(db: Db): void {
   ensureColumn(db, 'positions', 'dead_ticks', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'orders', 'mcap_usd', 'REAL');
   ensureColumn(db, 'orders', 'venue', 'TEXT');
+  // Holders e ligação de carteiras na decisão: é o que permite conferir depois
+  // se esses filtros separam os tokens que caem dos que sobem.
+  ensureColumn(db, 'decisions', 'analysis_json', 'TEXT');
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -621,13 +624,15 @@ export interface Decision {
   configHash: string;
   /** PairSnapshot completo na hora da decisão (JSON). */
   snapshotJson: string;
+  /** Holders e ligação de carteiras na hora da decisão (JSON). null = decisão antiga. */
+  analysisJson: string | null;
 }
 
 export function recordDecision(db: Db, d: Omit<Decision, 'id'>): void {
   db.prepare(
     `INSERT INTO decisions (ts, mode, mint, symbol, stage, outcome, entry_score, risk_score,
-       ai_decision, ai_confidence, price_usd, config_hash, snapshot_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ai_decision, ai_confidence, price_usd, config_hash, snapshot_json, analysis_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     d.ts,
     d.mode,
@@ -642,6 +647,7 @@ export function recordDecision(db: Db, d: Omit<Decision, 'id'>): void {
     d.priceUsd,
     d.configHash,
     d.snapshotJson,
+    d.analysisJson,
   );
 }
 
@@ -660,6 +666,7 @@ interface DecisionRow {
   price_usd: number;
   config_hash: string;
   snapshot_json: string;
+  analysis_json: string | null;
 }
 
 export function listDecisions(
@@ -692,5 +699,6 @@ export function listDecisions(
     priceUsd: r.price_usd,
     configHash: r.config_hash,
     snapshotJson: r.snapshot_json,
+    analysisJson: r.analysis_json,
   }));
 }

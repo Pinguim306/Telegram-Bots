@@ -107,7 +107,8 @@ export function cachedSource<T>(
 export interface TokenAnalysis {
   onchain: OnchainTokenInfo | null;
   holders: HolderStats | null;
-  linkage: LinkageReport | null;
+  /** undefined = não se aplica (fora da curve ou desligada); null = leitura falhou. */
+  linkage: LinkageReport | null | undefined;
   rugcheck: RugcheckSummary;
   report: RiskReport;
 }
@@ -1018,25 +1019,26 @@ export class TraderEngine {
     // só como ÚLTIMO custo do funil: ~20-30 chamadas de RPC. Timeout de 12s
     // vira null — a análise nunca segura o tick.
     const linkage =
-      curve && this.cfg.risk.linkageEnabled && this.chain.getHolderLinkage
+      onchain && curve && this.cfg.risk.linkageEnabled && this.chain.getHolderLinkage
         ? await withTimeoutNull(
-            this.chain.getHolderLinkage(mint, structural, {
+            this.chain.getHolderLinkage(mint, onchain, structural, {
               topN: this.cfg.risk.linkageTopN,
               slotTolerance: this.cfg.risk.linkageSlotTolerance,
             }),
             12_000,
           )
-        : null;
-    if (linkage && (linkage.sameSlotCluster > 1 || linkage.sharedFunderCluster > 1)) {
+        : undefined;
+    if (linkage) {
       this.log.info(
         {
           mint,
           carteirasChecadas: linkage.checkedWallets,
           mesmoBloco: linkage.sameSlotCluster,
           mesmaMae: linkage.sharedFunderCluster,
-          recemCriadas: linkage.freshWallets,
+          descartaveis: linkage.freshWallets,
+          top10Pct: holders?.top10Pct,
         },
-        'Ligação entre carteiras do topo',
+        'Carteiras do topo analisadas',
       );
     }
     const rugcheck = await this.sources.rugcheck(mint);
@@ -1088,6 +1090,7 @@ export class TraderEngine {
         priceUsd: snap.priceUsd,
         configHash: configHash(this.cfg),
         snapshotJson: JSON.stringify(snap),
+        analysisJson: JSON.stringify({ holders: analysis.holders, linkage: analysis.linkage ?? null }),
       });
     };
 
@@ -1117,7 +1120,8 @@ export class TraderEngine {
         },
         'Risco reprovou o token',
       );
-      decide('risco', `${report.verdict}: ${report.flags.map((f) => f.id).join(', ')}`);
+      const verdict = report.verdict === 'vetoed' ? 'vetado' : 'reprovado';
+      decide('risco', `${verdict}: ${report.flags.map((f) => f.label).join('; ')}`);
       return false;
     }
 
@@ -1137,6 +1141,7 @@ export class TraderEngine {
           (rc.available ? rc.holderCount : null) ?? analysis.holders?.holderCount ?? null,
         top10Pct: (rc.available ? rc.top10Pct : null) ?? analysis.holders?.top10Pct ?? null,
         lpLockedPct: rc.available ? rc.lpLockedPct : null,
+        linkage: analysis.linkage ?? null,
         curve,
       });
       if (verdict) {
