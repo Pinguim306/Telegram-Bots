@@ -34,7 +34,7 @@ const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
  *   - escrita sem application/json: é o tipo que um site alheio consegue enviar
  *     sem o navegador pedir permissão antes.
  */
-function refusal(req: http.IncomingMessage): { status: number; error: string } | null {
+export function refusal(req: http.IncomingMessage): { status: number; error: string } | null {
   const host = req.headers.host ?? '';
   if (!LOCAL_HOSTS.has(host.replace(/:\d+$/, ''))) {
     return { status: 403, error: 'acesso só por localhost' };
@@ -98,7 +98,7 @@ function parseAnalysis(json: string | null): unknown {
   }
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+export function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',

@@ -420,6 +420,11 @@ export interface TraderEnv {
   /** Chave da API da Anthropic — liga o filtro de IA quando ai.enabled=true. */
   anthropicApiKey?: string;
   dataDir: string;
+  /**
+   * Websocket do laboratório. Separado do SOLANA_RPC_URL de propósito: a fita
+   * recebe ~100 transações por segundo e esgotaria a cota de um RPC com chave.
+   */
+  labWsUrl: string;
 }
 
 function envOrUndefined(name: string): string | undefined {
@@ -466,6 +471,7 @@ export function loadEnv(): TraderEnv {
     jupiterApiKey: envOrUndefined('JUPITER_API_KEY'),
     anthropicApiKey: envOrUndefined('ANTHROPIC_API_KEY'),
     dataDir: resolve(projectRoot, process.env.DATA_DIR ?? './data'),
+    labWsUrl: envOrUndefined('LAB_WS_URL') ?? 'wss://api.mainnet-beta.solana.com',
   };
 }
 

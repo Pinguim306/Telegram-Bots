@@ -129,6 +129,7 @@ describe('trava do modo live', () => {
         liveDowngraded: false,
         jupiterBaseUrl: '',
         dataDir: '',
+        labWsUrl: '',
       }),
     ).not.toThrow();
   });
@@ -145,6 +146,7 @@ describe('trava do modo live', () => {
         liveDowngraded: false,
         jupiterBaseUrl: '',
         dataDir: '',
+        labWsUrl: '',
       }),
     ).toThrow(LIVE_ACK_PHRASE);
   });
@@ -160,6 +162,7 @@ describe('trava do modo live', () => {
         liveDowngraded: false,
         jupiterBaseUrl: '',
         dataDir: '',
+        labWsUrl: '',
       }),
     ).toThrow('SOLANA_PRIVATE_KEY');
   });
