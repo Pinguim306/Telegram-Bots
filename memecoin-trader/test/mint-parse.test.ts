@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   MINT_ACCOUNT_MIN_SIZE,
+  parseMetaplexUri,
   parseMintAccount,
   parseToken2022Extensions,
+  parseToken2022Uri,
   rawToUi,
 } from '../src/chains/solana/mint.js';
 
@@ -137,6 +139,49 @@ describe('parseToken2022Extensions', () => {
     const result = parseToken2022Extensions(token2022Data([{ type: 99, length: 4 }]));
     expect(result.all).toEqual(['ext_99']);
     expect(result.dangerous).toEqual([]);
+  });
+});
+
+describe('link do metadado', () => {
+  const URI = 'https://ipfs.io/ipfs/bafkreiabc';
+  /** Texto do Borsh: tamanho u32 na frente, com zeros de preenchimento (Metaplex). */
+  const text = (value: string, pad = 0) => {
+    const bytes = Buffer.from(value.padEnd(pad, '\0'));
+    const size = Buffer.alloc(4);
+    size.writeUInt32LE(bytes.length);
+    return Buffer.concat([size, bytes]);
+  };
+  const token2022 = (body: Buffer, declared = body.length) => {
+    const head = Buffer.alloc(166);
+    head[165] = 1;
+    const pointer = Buffer.alloc(4 + 64); // metadataPointer vem antes no mint do pump.fun
+    pointer.writeUInt16LE(18, 0);
+    pointer.writeUInt16LE(64, 2);
+    const tlv = Buffer.alloc(4);
+    tlv.writeUInt16LE(19, 0);
+    tlv.writeUInt16LE(declared, 2);
+    return new Uint8Array(Buffer.concat([head, pointer, tlv, body]));
+  };
+
+  it('lê a extensão tokenMetadata do Token-2022', () => {
+    const body = Buffer.concat([Buffer.alloc(64), text('Gato'), text('GATO'), text(URI), Buffer.alloc(4)]);
+    expect(parseToken2022Uri(token2022(body))).toBe(URI);
+  });
+
+  it('lê a conta Metaplex, sem os zeros de preenchimento', () => {
+    const data = Buffer.concat([Buffer.alloc(65), text('Gato', 32), text('GATO', 10), text(URI, 200)]);
+    expect(parseMetaplexUri(new Uint8Array(data))).toBe(URI);
+  });
+
+  it('sem metadado, vazio ou com tamanho mentiroso = null, sem exceção', () => {
+    expect(parseToken2022Uri(mintData({}))).toBeNull();
+    expect(parseToken2022Uri(token2022Data([{ type: 18, length: 64 }]))).toBeNull();
+    expect(parseMetaplexUri(new Uint8Array(10))).toBeNull();
+    const vazio = Buffer.concat([Buffer.alloc(65), text('Gato'), text('GATO'), text('', 200)]);
+    expect(parseMetaplexUri(new Uint8Array(vazio))).toBeNull();
+    const mentira = Buffer.concat([Buffer.alloc(64), Buffer.from([255, 255, 255, 255])]);
+    expect(parseToken2022Uri(token2022(mentira))).toBeNull();
+    expect(parseToken2022Uri(token2022(mentira, 60_000))).toBeNull();
   });
 });
 

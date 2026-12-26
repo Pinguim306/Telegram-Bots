@@ -2,7 +2,7 @@ import type { Logger } from '../log.js';
 import { cleanLabel } from '../format.js';
 import type { CreatorInfo } from './creator.js';
 import type { PumpEvent } from './events.js';
-import type { SocialInfo } from './social.js';
+import type { SocialInfo } from '../datasources/social.js';
 import type { Strategy, Trigger } from './strategies.js';
 import { TokenState, type Features, type TapeTrade } from './token.js';
 import { VirtualPosition, type ExitReason, type ExitRule } from './virtual.js';

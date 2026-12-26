@@ -4,7 +4,7 @@ import { readCreator } from './creator.js';
 import { Lab } from './engine.js';
 import { startLabPage } from './page.js';
 import { strategyStats, type StrategyStats } from './report.js';
-import { readSocial } from './social.js';
+import { readSocial } from '../datasources/social.js';
 import type { Strategy } from './strategies.js';
 import { LabStore } from './store.js';
 import { PumpStream } from './stream.js';

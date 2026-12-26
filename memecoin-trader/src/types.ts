@@ -92,6 +92,8 @@ export interface OnchainTokenInfo {
    * do pump.fun ou a rede não informa.
    */
   mayhem?: boolean;
+  /** Link do metadado publicado por quem criou o token. É dado de um estranho. */
+  metadataUri?: string;
 }
 
 export interface HolderStats {

@@ -7,7 +7,7 @@ import { BUY_DELAY_SEC, CHECK_SEC, Lab, SELL_DELAY_SEC, type ClosedTrade } from 
 import { startLabPage } from '../src/lab/page.js';
 import { returnInterval, strategyStats, type Outcome } from '../src/lab/report.js';
 import type { CreatorInfo } from '../src/lab/creator.js';
-import type { SocialInfo } from '../src/lab/social.js';
+import type { SocialInfo } from '../src/datasources/social.js';
 import { LabStore } from '../src/lab/store.js';
 import type { Strategy } from '../src/lab/strategies.js';
 import { buyTokens, FEE, sellSol, VirtualPosition, type Reserves } from '../src/lab/virtual.js';

@@ -1,5 +1,5 @@
 import type { CreatorInfo } from './creator.js';
-import type { SocialInfo } from './social.js';
+import type { SocialInfo } from '../datasources/social.js';
 import type { WalletScore } from './wallets.js';
 
 /** Um trade já no formato comum à curve e ao PumpSwap. */

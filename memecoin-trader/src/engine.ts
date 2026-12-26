@@ -24,6 +24,7 @@ import {
   type Db,
   type Position,
 } from './db.js';
+import type { LinkedPost } from './datasources/social.js';
 import type { Logger } from './log.js';
 import { assessRisk, type RiskReport } from './risk.js';
 import { blockReason, positionSizeSol } from './sizing.js';
@@ -74,6 +75,8 @@ export interface Sources {
    * sem essa leitura; mint fora do mapa = vale o preço do indexador.
    */
   spotPrices?(mints: string[]): Promise<Map<string, number>>;
+  /** Post do X citado no metadado do token. Ausente em rede sem essa leitura. */
+  linkedPost?(metadataUri: string): Promise<LinkedPost | null>;
 }
 
 /**
@@ -1008,6 +1011,14 @@ export class TraderEngine {
       this.log.warn({ mint, err: err.message }, 'Leitura on-chain falhou');
       return null;
     });
+    // Só depois de graduar, onde o sinal foi medido. Corre junto com o resto da
+    // análise: o servidor do metadado é escolhido por quem criou o token.
+    const postRead =
+      onchain && !curve && this.cfg.risk.minPostAgeMin > 0 && this.sources.linkedPost
+        ? onchain.metadataUri
+          ? withTimeoutNull(this.sources.linkedPost(onchain.metadataUri), 10_000)
+          : null
+        : undefined;
     // Quem sabe quais contas são estruturais é a REDE, não o engine: derivar
     // aqui um endereço de bonding curve da Solana derrubaria o tick inteiro
     // num token EVM marcado como curve (a fourmeme, na BSC).
@@ -1048,7 +1059,7 @@ export class TraderEngine {
     // checagem de concentração simplesmente não existia naquela rede.
     const distribution = holders ?? (rugcheck.available ? (rugcheck.distribution ?? null) : null);
     const report = assessRisk(
-      { onchain, holders: distribution, rugcheck, curve, linkage },
+      { onchain, holders: distribution, rugcheck, curve, linkage, post: await postRead },
       this.cfg.risk,
     );
     return { onchain, holders: distribution, linkage, rugcheck, report };

@@ -150,6 +150,14 @@ const riskSchema = z.object({
    * x·y=k não se mantém; nas normais, em 74 de 74 se mantém.
    */
   vetoMayhem: z.boolean().default(true),
+  /**
+   * Token GRADUADO que aponta para um post do X mais novo que isto (minutos) é
+   * recusado. Medido em 5 dias e 1.429 graduações, comprando 1 min depois e
+   * segurando 15: post com menos de 1h perdeu 53% em média (474 casos); os
+   * demais, 13%. Não foi medido na bonding curve, e lá não se aplica.
+   * 0 = desligado.
+   */
+  minPostAgeMin: z.number().min(0).default(60),
   vetoRugcheckDanger: z.boolean(),
   /** true = sem relatório do RugCheck o token é rejeitado. */
   requireRugcheck: z.boolean(),

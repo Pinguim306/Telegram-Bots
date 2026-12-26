@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { classifyLinks, fetchTokenMetadata, isPrivateAddress, metadataUrls, parseX, readSocial } from '../src/lab/social.js';
+import { classifyLinks, fetchTokenMetadata, isPrivateAddress, metadataUrls, parseX, postTimestamp, readLinkedPost, readSocial } from '../src/datasources/social.js';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -91,5 +91,37 @@ describe('leitura do X', () => {
     expect(await readSocial('https://8.8.8.8/m', T0)).toBeNull();
     stub(meta, 200, { user: author });
     expect(await readSocial('https://8.8.8.8/m', T0)).toMatchObject({ found: true, followers: 1200 });
+  });
+});
+
+describe('idade do post pelo ID', () => {
+  // Post do exemplo da documentação do X; a data foi conferida no próprio X.
+  const ID = '1050118621198921728';
+  const TS = 1_539_202_764;
+  const metadata = (meta: unknown) => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (url: URL | string) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify(meta));
+    });
+    return urls;
+  };
+
+  it('lê a data dentro do ID', () => {
+    expect(Math.abs(postTimestamp(ID) - TS)).toBeLessThan(2);
+  });
+
+  it('calcula a idade agora, sem consultar o X', async () => {
+    const urls = metadata({ twitter: `https://x.com/fulano/status/${ID}` });
+    const post = await readLinkedPost('https://8.8.8.8/m', TS + 23 * 60);
+    expect(post!.ageMin).toBeCloseTo(23, 0);
+    expect(urls).toEqual(['https://8.8.8.8/m']);
+  });
+
+  it('separa "não aponta para post" de "não consegui ler"', async () => {
+    metadata({ twitter: 'https://x.com/fulano' });
+    expect(await readLinkedPost('https://8.8.8.8/m', TS)).toEqual({ ageMin: null });
+    vi.stubGlobal('fetch', async () => new Response('', { status: 503 }));
+    expect(await readLinkedPost('https://8.8.8.8/m', TS)).toBeNull();
   });
 });

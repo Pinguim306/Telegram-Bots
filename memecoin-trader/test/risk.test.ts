@@ -60,6 +60,24 @@ describe('assessRisk', () => {
     expect(assessRisk(mayhem, { ...cfg, vetoMayhem: false }).verdict).toBe('approved');
   });
 
+  it('veta post do X recente — no limite configurado e só quando ligado', () => {
+    const veto = (ageMin: number | null, minPostAgeMin = 60) =>
+      assessRisk(input({ post: { ageMin } }), { ...cfg, minPostAgeMin }).verdict;
+    expect(cfg.minPostAgeMin).toBe(60);
+    expect(veto(23)).toBe('vetoed');
+    expect(veto(59.9)).toBe('vetoed');
+    expect(veto(60)).toBe('approved');
+    expect(veto(null)).toBe('approved'); // não aponta para post nenhum
+    expect(veto(23, 0)).toBe('approved');
+    expect(assessRisk(input({ post: { ageMin: 59.9 } }), cfg).flags[0]!.label).toContain('59 min');
+  });
+
+  it('post ilegível não veta nem pontua, mas aparece', () => {
+    const report = assessRisk(input({ post: null }), cfg);
+    expect(report).toMatchObject({ verdict: 'approved', score: 0 });
+    expect(report.flags.map((f) => f.id)).toEqual(['post_missing']);
+  });
+
   it('veta mint authority ativa', () => {
     const report = assessRisk(input({ onchain: { ...cleanOnchain, mintAuthorityActive: true } }), cfg);
     expect(report.verdict).toBe('vetoed');

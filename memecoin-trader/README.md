@@ -256,6 +256,11 @@ exige `minScore`.
 - **freeze authority ativa** — o dono congela sua conta e você nunca mais vende;
 - **mint authority ativa** — supply infinito;
 - **mayhem mode do pump.fun** (`vetoMayhem`) — o preço muda sem haver trade;
+- **post do X com menos de 1 hora, em token já graduado** (`minPostAgeMin`, 0 desliga) —
+  o token nasceu em cima da notícia e murcha com ela. Em 1.429 graduações de 5 dias,
+  comprando 1 min depois e segurando 15, esses perderam 53% em média (474 casos) e os
+  demais, 13%. A data sai do próprio ID do post, sem consultar o X. Não vale na bonding
+  curve, onde não foi medido. Se o metadado do token não abrir, o bot avisa e segue;
 - **extensões honeypot do Token-2022** — `permanentDelegate` (confisca seus tokens),
   `transferHook` (código arbitrário decide se o transfer passa), `nonTransferable`,
   `defaultAccountState`, `pausable`;

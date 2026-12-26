@@ -16,14 +16,17 @@ import { curveAddress, curveTokenAccount, parseCurveAccount } from './pumpcurve.
 import { ANALYSIS_FALLBACK_RPC, createRpc, type RpcCall } from './rpc.js';
 import {
   MINT_ACCOUNT_MIN_SIZE,
+  parseMetaplexUri,
   parseMintAccount,
   parseToken2022Extensions,
+  parseToken2022Uri,
   rawToUi,
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from './mint.js';
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
+const METAPLEX_PROGRAM_ID = new PublicKey('metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s');
 /** A concentração e a ligação de carteiras usam a mesma leitura de holders. */
 const HOLDERS_TTL_MS = 15_000;
 
@@ -212,7 +215,15 @@ export class SolanaChain implements ChainAdapter {
     }
     // A curve do pump.fun vem na mesma chamada: é ela que diz se a moeda está em
     // mayhem mode. Token que não é do pump.fun simplesmente não tem essa conta.
-    const [account, curveInfo] = await this.conn.getMultipleAccountsInfo([pubkey, curveAddress(mint)]);
+    const [metaplexKey] = PublicKey.findProgramAddressSync(
+      [Buffer.from('metadata'), METAPLEX_PROGRAM_ID.toBuffer(), pubkey.toBuffer()],
+      METAPLEX_PROGRAM_ID,
+    );
+    const [account, curveInfo, metaplex] = await this.conn.getMultipleAccountsInfo([
+      pubkey,
+      curveAddress(mint),
+      metaplexKey,
+    ]);
     if (!account || account.data.length < MINT_ACCOUNT_MIN_SIZE) return null;
     const curve = curveInfo ? parseCurveAccount(curveInfo.data) : null;
 
@@ -227,6 +238,7 @@ export class SolanaChain implements ChainAdapter {
     const extensions = token2022
       ? parseToken2022Extensions(data)
       : { all: [], dangerous: [], taxing: [] };
+    const metadataUri = parseToken2022Uri(data) ?? (metaplex ? parseMetaplexUri(new Uint8Array(metaplex.data)) : null);
 
     return {
       mintAuthorityActive: parsed.mintAuthorityActive,
@@ -238,6 +250,7 @@ export class SolanaChain implements ChainAdapter {
       supplyRaw: parsed.supplyRaw,
       supplyUi: rawToUi(parsed.supplyRaw, parsed.decimals),
       ...(curve ? { mayhem: curve.mayhem } : {}),
+      ...(metadataUri ? { metadataUri } : {}),
     };
   }
 

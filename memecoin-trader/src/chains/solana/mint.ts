@@ -121,24 +121,65 @@ export interface MintExtensions {
  * as entradas TLV começam em 166: [tipo u16 LE][tamanho u16 LE][dados].
  */
 export function parseToken2022Extensions(data: Uint8Array): MintExtensions {
-  const none: MintExtensions = { all: [], dangerous: [], taxing: [] };
-  if (data.length <= 166 || data[165] !== 1) return none;
-
-  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const all: string[] = [];
   const dangerous: string[] = [];
   const taxing: string[] = [];
-
-  let offset = 166;
-  while (offset + 4 <= data.length) {
-    const type = view.getUint16(offset, true);
-    const length = view.getUint16(offset + 2, true);
-    if (type === 0) break; // padding no fim
+  for (const { type } of tlvEntries(data)) {
     const name = EXTENSION_NAMES[type] ?? `ext_${type}`;
     all.push(name);
     if (DANGEROUS_EXTENSIONS.has(type)) dangerous.push(name);
     if (TAXING_EXTENSIONS.has(type)) taxing.push(name);
-    offset += 4 + length;
   }
   return { all, dangerous, taxing };
+}
+
+function* tlvEntries(data: Uint8Array): Generator<{ type: number; body: Uint8Array }> {
+  if (data.length <= 166 || data[165] !== 1) return;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let offset = 166;
+  while (offset + 4 <= data.length) {
+    const type = view.getUint16(offset, true);
+    const length = view.getUint16(offset + 2, true);
+    if (type === 0) return; // padding no fim
+    yield { type, body: data.subarray(offset + 4, offset + 4 + length) };
+    offset += 4 + length;
+  }
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Link do metadado (onde o criador publica nome, imagem e o X)
+// ─────────────────────────────────────────────────────────────
+
+const TOKEN_METADATA_EXTENSION = 19;
+
+/** Link do metadado dentro do próprio mint Token-2022. */
+export function parseToken2022Uri(data: Uint8Array): string | null {
+  for (const { type, body } of tlvEntries(data)) {
+    // Antes dos textos: autoridade de alteração (32 bytes) e mint (32).
+    if (type === TOKEN_METADATA_EXTENSION) return readUri(body, 64);
+  }
+  return null;
+}
+
+/** Link do metadado na conta do Metaplex, usada pelos mints do SPL Token clássico. */
+export function parseMetaplexUri(data: Uint8Array): string | null {
+  // Antes dos textos: tipo da conta (1 byte), autoridade (32) e mint (32).
+  return readUri(data, 65);
+}
+
+/** Nome, símbolo e link vêm em sequência, cada um com o tamanho (u32) na frente. */
+function readUri(data: Uint8Array, start: number): string | null {
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let offset = start;
+  let text = data.subarray(0, 0);
+  for (let field = 0; field < 3; field++) {
+    if (offset + 4 > data.length) return null;
+    const length = view.getUint32(offset, true);
+    offset += 4;
+    if (offset + length > data.length) return null;
+    text = data.subarray(offset, offset + length);
+    offset += length;
+  }
+  // O Metaplex completa o campo com zeros até o tamanho fixo.
+  return new TextDecoder().decode(text).replaceAll('\0', '').trim() || null;
 }
