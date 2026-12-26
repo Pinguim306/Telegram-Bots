@@ -28,7 +28,7 @@ const COPY_MAX_AGE_SEC = 30 * 60;
 /** Posição atravessada por um buraco maior que este na fita não conta. */
 const MAX_GAP_SEC = 30;
 
-export interface ClosedTrade {
+export interface ClosedTrade<F = Features> {
   strategy: string;
   rev: number;
   mint: string;
@@ -38,8 +38,9 @@ export interface ClosedTrade {
   sizeSol: number;
   pnlSol: number;
   pnlPct: number;
-  reason: ExitReason;
-  features: Features;
+  reason: string;
+  /** O que se sabia na hora, para análise posterior. */
+  features: F;
 }
 
 export interface LabDeps {

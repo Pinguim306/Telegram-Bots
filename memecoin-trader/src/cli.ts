@@ -44,6 +44,7 @@ import { PumpPortalFeed } from './datasources/pumpportal.js';
 import { fetchRugcheck } from './datasources/rugcheck.js';
 import { readLinkedPost } from './datasources/social.js';
 import { cachedSource, TraderEngine, type Sources } from './engine.js';
+import { OPERATED_RULES } from './lab/operated.js';
 import { buildReport, runLab } from './lab/run.js';
 import { MIN_DAYS, MIN_TRADES } from './lab/report.js';
 import { LabStore } from './lab/store.js';
@@ -624,12 +625,24 @@ async function cmdLab(args: string[]): Promise<void> {
     const stop = new AbortController();
     const onSignal = (): void => {
       if (stop.signal.aborted) process.exit(130);
-      logger.info('Encerrando o laboratório — posições virtuais abertas são descartadas');
+      logger.info('Encerrando o laboratório — posições virtuais curtas são descartadas; as de tokens de robô continuam na próxima vez');
       stop.abort();
     };
     process.on('SIGINT', onSignal);
     process.on('SIGTERM', onSignal);
-    await runLab({ store, strategies: STRATEGIES, wsUrl: env.labWsUrl, port: LAB_PORT, log: logger }, stop.signal);
+    await runLab(
+      {
+        store,
+        strategies: STRATEGIES,
+        rules: OPERATED_RULES,
+        wsUrl: env.labWsUrl,
+        rpcUrls: env.rpcUrls,
+        jupiter: new JupiterClient(env.jupiterBaseUrl, env.jupiterApiKey),
+        port: LAB_PORT,
+        log: logger,
+      },
+      stop.signal,
+    );
     printLabReport(store);
   } finally {
     store.close();
@@ -638,7 +651,7 @@ async function cmdLab(args: string[]): Promise<void> {
 }
 
 function printLabReport(store: LabStore): void {
-  const { hours, rows } = buildReport(store, STRATEGIES);
+  const { hours, rows } = buildReport(store, [...STRATEGIES, ...OPERATED_RULES]);
   console.log(`\nLaboratório: ${hours.toFixed(1)}h de mercado observadas\n`);
   console.log(
     table(
