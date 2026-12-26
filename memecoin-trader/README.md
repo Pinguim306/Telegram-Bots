@@ -224,7 +224,8 @@ exige `minScore`.
   `defaultAccountState`, `pausable`;
 - **`rugged: true` no RugCheck** — o rug já aconteceu;
 - **flags danger do RugCheck** não relacionadas a LP (copycat, insider etc.);
-- mint account ilegível (`requireOnchain`) — comprar às cegas é o oposto de análise.
+- mint account ilegível (`requireOnchain`) — comprar às cegas é o oposto de análise;
+- **distribuição de holders desconhecida** (`requireHolderDistribution`) — mesmo motivo.
 
 **Score 0–100** (acima de `maxScore` rejeita): concentração de holders (top 1 / top 10),
 LP pouco travada, score alto no RugCheck, poucos holders, taxa de transferência embutida,
@@ -248,8 +249,17 @@ Detalhes de calibração que vieram de dados reais, não de teoria:
 - **Ligação entre carteiras** (`linkage*`): dez carteiras "diferentes" com 8% cada
   parecem distribuição saudável — até se ver que compraram no **mesmo bloco** (bundle)
   ou foram fundadas pela **mesma carteira-mãe** (fee payer da primeira transação de cada
-  uma). Os dois sinais são lidos on-chain (~20–30 chamadas de RPC, só no último degrau
-  do funil, com timeout e fail-open) e pontuam alto o suficiente para rejeitar sozinhos.
+  uma). São lidos on-chain (~20–30 chamadas de RPC, só no último degrau do funil, com
+  timeout) e pontuam alto o suficiente para rejeitar sozinhos. Leitura que falha vira a
+  flag `linkage_missing`, nunca um "limpo".
+- **Carteiras descartáveis** (`maxFreshWallets`): quantas das maiores carteiras têm menos
+  de 25 transações na vida inteira. Acima do limite, rejeita.
+- **De onde vêm essas leituras**: o RPC público padrão bloqueia `getTokenLargestAccounts`,
+  então os holders vêm de `getProgramAccounts` filtrado pelo mint. As transações do
+  pump.fun hoje são quase todas **v1**, que o web3.js 1.x não abre; por isso o histórico é
+  lido por JSON-RPC cru (`src/chains/solana/rpc.ts`). Se o seu RPC recusar uma consulta de
+  análise, o bot tenta o nó público da PublicNode, que recebe só endereços públicos do
+  token e dos holders. `npm run trader -- doctor` testa as duas leituras.
 
 ### 5. Segunda opinião da IA (config `ai`) — opcional
 

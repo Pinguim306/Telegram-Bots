@@ -170,12 +170,13 @@ const riskSchema = z.object({
   /**
    * true = token na curve SEM distribuição conhecida é rejeitado.
    *
-   * Na Solana a distribuição vem do RPC e quase nunca falta, então o default é
-   * false. Na BSC a única fonte é o GoPlus, que ainda não computou os holders
-   * dos tokens mais novos — justamente a população onde o bundle é mais
-   * provável. Ligado, o bot deixa de comprar o que não consegue verificar.
+   * Já foi false, com a justificativa de que na Solana o dado "quase nunca
+   * falta". Faltava sempre no RPC público padrão, que bloqueia a consulta, e o
+   * bot comprou 92 de 92 tokens de curve sem saber quem os segurava. Na BSC a
+   * única fonte é o GoPlus, que ainda não computou os holders dos tokens mais
+   * novos — justamente onde o bundle é mais provável.
    */
-  requireHolderDistribution: z.boolean().default(false),
+  requireHolderDistribution: z.boolean().default(true),
   /**
    * Análise de LIGAÇÃO entre as carteiras do topo (token na curve): compra no
    * mesmo bloco (bundle) e financiador comum (carteira-mãe). Concentração
@@ -198,6 +199,12 @@ const riskSchema = z.object({
   maxSameSlotCluster: z.number().int().min(1).default(3),
   /** Acima disso, carteiras com a mesma carteira-mãe pontuam alto contra. */
   maxSharedFunderCluster: z.number().int().min(1).default(2),
+  /**
+   * Acima disso, carteiras descartáveis (menos de 25 transações na vida) entre
+   * os maiores holders rejeitam o token. Para desligar, use o valor de
+   * linkageTopN.
+   */
+  maxFreshWallets: z.number().int().min(0).max(20).default(2),
   minLpLockedPct: z.number().min(0).max(100),
   maxRugcheckScore: z.number().min(0).max(100),
   minHolderCount: z.number().int().min(0),

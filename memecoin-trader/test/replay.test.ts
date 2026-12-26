@@ -116,6 +116,7 @@ describe('decisions no banco', () => {
       priceUsd: 0.001,
       configHash: 'abcd1234',
       snapshotJson: '{"pairAddress":"Pool1"}',
+      analysisJson: null,
     };
     recordDecision(db, { ...base, ts: 100, stage: 'risco', outcome: 'vetoed: rugcheck_danger' });
     recordDecision(db, {

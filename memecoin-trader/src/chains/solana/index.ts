@@ -10,8 +10,10 @@ import {
 } from '@solana/web3.js';
 import type { Logger } from '../../log.js';
 import type { ChainAdapter, ChainKey, OnchainTokenInfo, HolderStats } from '../../types.js';
+import { readHolders, type HolderList } from './holders.js';
 import { analyzeHolderLinkage } from './linkage.js';
 import { curveAddress, curveTokenAccount, parseCurveAccount } from './pumpcurve.js';
+import { ANALYSIS_FALLBACK_RPC, createRpc, type RpcCall } from './rpc.js';
 import {
   MINT_ACCOUNT_MIN_SIZE,
   parseMintAccount,
@@ -22,6 +24,8 @@ import {
 } from './mint.js';
 
 export const LAMPORTS_PER_SOL = 1_000_000_000;
+/** A concentração e a ligação de carteiras usam a mesma leitura de holders. */
+const HOLDERS_TTL_MS = 15_000;
 
 /**
  * O destino da transação NÃO pôde ser determinado: ela foi transmitida, mas o
@@ -116,11 +120,14 @@ export function computeTxFill(
  */
 export class SolanaChain implements ChainAdapter {
   readonly key: ChainKey = 'solana';
+  private readonly holderReads = new Map<string, { at: number; list: Promise<HolderList | null> }>();
 
   constructor(
     readonly conn: Connection,
     private readonly keypair: Keypair | null,
     private readonly log: Logger,
+    /** Leituras de análise que o web3.js não faz — ver rpc.ts. */
+    private readonly rpc: RpcCall = createRpc([conn.rpcEndpoint, ANALYSIS_FALLBACK_RPC]),
   ) {}
 
   /**
@@ -253,17 +260,25 @@ export class SolanaChain implements ChainAdapter {
     excludeAccounts: string[] = [],
   ): Promise<HolderStats | null> {
     if (info.supplyRaw <= 0n) return null;
-    const res = await this.conn.getTokenLargestAccounts(new PublicKey(mint));
-    const entries = res.value.map((a) => {
-      let raw = 0n;
-      try {
-        raw = BigInt(a.amount);
-      } catch {
-        // conta ilegível conta como zero
-      }
-      return { address: a.address.toBase58(), raw };
-    });
-    return computeHolderStats(entries, info.supplyRaw, excludeAccounts);
+    const list = await this.readHoldersCached(mint, info.token2022);
+    if (!list) return null;
+    const stats = computeHolderStats(list.accounts, info.supplyRaw, excludeAccounts);
+    if (!stats || !list.complete) return stats;
+    const exclude = new Set(excludeAccounts);
+    const owners = new Set(list.accounts.filter((a) => !exclude.has(a.address)).map((a) => a.owner));
+    return { ...stats, holderCount: owners.size };
+  }
+
+  private readHoldersCached(mint: string, token2022: boolean): Promise<HolderList | null> {
+    const now = Date.now();
+    for (const [key, read] of this.holderReads) {
+      if (now - read.at > HOLDERS_TTL_MS) this.holderReads.delete(key);
+    }
+    const cached = this.holderReads.get(mint);
+    if (cached) return cached.list;
+    const list = readHolders(this.rpc, mint, token2022);
+    this.holderReads.set(mint, { at: now, list });
+    return list;
   }
 
   /** Na curve do pump.fun, a conta estrutural é o vault (ATA do curve PDA). */
@@ -279,10 +294,18 @@ export class SolanaChain implements ChainAdapter {
   /** Ligação entre carteiras do topo — ver src/chains/solana/linkage.ts. */
   async getHolderLinkage(
     mint: string,
+    info: OnchainTokenInfo,
     excludeAccounts: string[],
     opts: { topN: number; slotTolerance: number },
   ) {
-    return analyzeHolderLinkage(this.conn, mint, excludeAccounts, opts);
+    const list = await this.readHoldersCached(mint, info.token2022);
+    if (!list) return null;
+    const exclude = new Set(excludeAccounts);
+    return analyzeHolderLinkage(
+      this.rpc,
+      list.accounts.filter((a) => !exclude.has(a.address)),
+      opts,
+    );
   }
 
   /**

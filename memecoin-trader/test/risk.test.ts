@@ -162,17 +162,45 @@ describe('assessRisk', () => {
     expect(report.flags.filter((f) => f.id.startsWith('curve_top'))).toHaveLength(0);
   });
 
-  it('curve sem leitura de holders pontua leve — dado faltando nunca é dado bom', () => {
-    const report = assessRisk(
-      input({
-        curve: true,
-        holders: null,
-        rugcheck: { ...cleanRugcheck, top10Pct: null, holderCount: null },
-      }),
-      cfg,
-    );
+  it('curve sem leitura de holders é vetada por padrão — não se compra sem saber quem segura', () => {
+    const missing = input({
+      curve: true,
+      holders: null,
+      rugcheck: { ...cleanRugcheck, top10Pct: null, holderCount: null },
+    });
+    const report = assessRisk(missing, cfg);
     expect(report.flags.some((f) => f.id === 'curve_holders_missing')).toBe(true);
-    expect(report.verdict).toBe('approved');
+    expect(report.verdict).toBe('vetoed');
+    // Quem preferir o comportamento antigo desliga no config.
+    expect(assessRisk(missing, { ...cfg, requireHolderDistribution: false }).verdict).toBe('approved');
+  });
+
+  it('curve: histórico das carteiras que falhou aparece e pontua; não coletado não pontua', () => {
+    const base = {
+      curve: true,
+      rugcheck: { ...cleanRugcheck, top10Pct: null, holderCount: null },
+      holders: { top1Pct: 9, top10Pct: 55, holderCount: null, source: 'onchain' as const },
+    };
+    const ids = (report: { flags: { id: string }[] }) => report.flags.map((f) => f.id);
+    expect(ids(assessRisk(input({ ...base, linkage: null }), cfg))).toContain('linkage_missing');
+    expect(ids(assessRisk(input(base), cfg))).not.toContain('linkage_missing');
+  });
+
+  it('curve: carteiras descartáveis demais no topo rejeitam sozinhas', () => {
+    const withFresh = (freshWallets: number) =>
+      assessRisk(
+        input({
+          curve: true,
+          rugcheck: { ...cleanRugcheck, top10Pct: null, holderCount: null },
+          holders: { top1Pct: 9, top10Pct: 55, holderCount: null, source: 'onchain' },
+          linkage: { checkedWallets: 10, sameSlotCluster: 1, sharedFunderCluster: 1, freshWallets },
+        }),
+        cfg,
+      );
+    expect(withFresh(cfg.maxFreshWallets).verdict).toBe('approved');
+    const report = withFresh(cfg.maxFreshWallets + 1);
+    expect(report.verdict).toBe('rejected');
+    expect(report.flags.map((f) => f.id)).toEqual(['fresh_wallets']);
   });
 
   it('curve: carteiras compradas no MESMO bloco (bundle) rejeitam mesmo com concentração ok', () => {
@@ -207,7 +235,7 @@ describe('assessRisk', () => {
         curve: true,
         rugcheck: { ...cleanRugcheck, top10Pct: null, holderCount: null },
         holders: { top1Pct: 9, top10Pct: 55, holderCount: null, source: 'onchain' },
-        linkage: { checkedWallets: 10, sameSlotCluster: 2, sharedFunderCluster: 2, freshWallets: 3 },
+        linkage: { checkedWallets: 10, sameSlotCluster: 2, sharedFunderCluster: 2, freshWallets: 2 },
       }),
       cfg,
     );
@@ -260,7 +288,7 @@ describe('assessRisk', () => {
           top10Pct: null,
         },
       }),
-      cfg,
+      { ...cfg, requireHolderDistribution: false },
     );
     // 10 (t22) + 10 (holders) + 20 (score alto) + 10 (warns) + 12 (LP) + 12 (poucos holders) > 40
     expect(report.verdict).toBe('rejected');

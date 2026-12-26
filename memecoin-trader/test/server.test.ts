@@ -7,7 +7,7 @@ import pino from 'pino';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { PaperBroker } from '../src/brokers.js';
 import { loadTraderConfig, type TraderConfig } from '../src/config.js';
-import { openTraderDb, type Db } from '../src/db.js';
+import { openTraderDb, recordDecision, type Db } from '../src/db.js';
 import { TraderEngine, type Sources } from '../src/engine.js';
 import { startDashboard } from '../src/server.js';
 import type {
@@ -210,5 +210,29 @@ describe('painel web', () => {
     const o = (await (await fetch(base + '/api/overview')).json()) as Record<string, any>;
     expect(o.stats).toMatchObject({ n: 0, minSample: 100, byExitReason: [] });
     expect(o.decisions).toEqual([]);
+
+    const analysis = {
+      holders: { top1Pct: 9, top10Pct: 55, holderCount: 80, source: 'onchain' },
+      linkage: { checkedWallets: 10, sameSlotCluster: 2, sharedFunderCluster: 1, freshWallets: 4 },
+    };
+    const decision = {
+      ts: Math.floor(Date.now() / 1000),
+      mode: 'paper' as const,
+      mint: 'MintX',
+      symbol: 'X',
+      stage: 'risco' as const,
+      outcome: 'reprovado',
+      entryScore: 65,
+      riskScore: 47,
+      aiDecision: null,
+      aiConfidence: null,
+      priceUsd: 1,
+      configHash: 'abc',
+      snapshotJson: '{}',
+    };
+    recordDecision(db, { ...decision, analysisJson: JSON.stringify(analysis) });
+    recordDecision(db, { ...decision, ts: decision.ts - 1, analysisJson: null });
+    const after = (await (await fetch(base + '/api/overview')).json()) as Record<string, any>;
+    expect(after.decisions.map((d: { analysis: unknown }) => d.analysis)).toEqual([analysis, null]);
   });
 });
