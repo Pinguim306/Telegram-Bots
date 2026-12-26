@@ -228,7 +228,7 @@ describe('PumpStream', () => {
       sockets[1]!.emit('open');
       sockets[1]!.deliver('n', [`Program data: ${BUY}`], null, 120);
       expect(events.at(-1)!.slot).toBe(100); // guardada, esperando a velha
-      for (let t = 0; t < 11; t++) {
+      for (let t = 0; t < 13; t++) {
         sockets[0]!.deliver(`p${t}`, [`Program data: ${BUY}`], null, 100);
         vi.advanceTimersByTime(1_000);
       }

@@ -26,14 +26,14 @@ const STALL_MS = 15_000;
 const RECONNECT_MS = 250;
 const RECONNECT_MAX_MS = 30_000;
 /** Intervalo entre trocas de conexão: começa curto e se ajusta ao atraso medido. */
-const ROTATE_START_MS = 15_000;
-const ROTATE_MIN_MS = 12_000;
+const ROTATE_START_MS = 6_000;
+const ROTATE_MIN_MS = 4_000;
 const ROTATE_MAX_MS = 5 * 60_000;
 /** Slots que a conexão velha estava atrás da nova na hora da troca. */
 const LAG_OK = 3;
-const LAG_HIGH = 12;
+const LAG_HIGH = 9;
 /** Quanto a conexão nova espera a velha terminar de entregar o atrasado. */
-const HANDOVER_MS = 10_000;
+const HANDOVER_MS = 12_000;
 /** Depois de graduar, por quanto tempo seguir o pool. */
 const POOL_WATCH_MS = 90 * 60_000;
 const SEEN_MAX = 60_000;
@@ -51,10 +51,11 @@ interface Conn {
 }
 
 /**
- * Fita de trades do pump.fun. Medido no RPC público: a conexão vai ficando para
- * trás da rede (~1 slot por segundo) e é derrubada com uns 30 slots de atraso,
- * levando junto o que ainda não tinha entregado. Com reconexão simples, ou mesmo
- * com duas conexões abertas, isso custava 8% dos slots.
+ * Fita de trades do pump.fun. Medido no RPC público: cada conexão recebe uns
+ * 600 KB/s, menos do que a fita precisa. Ela vai ficando para trás (1 a 2 slots
+ * por segundo) e é derrubada com uns 30 slots de atraso, levando junto o que ainda
+ * não tinha entregado. Com reconexão simples, ou mesmo com duas conexões abertas,
+ * isso custava de 8% a 14% dos slots.
  *
  * Por isso a troca é planejada: a conexão nova abre antes de o atraso crescer, e o
  * que ela entrega espera a velha chegar ao mesmo ponto. Nada se perde e os trades
@@ -93,7 +94,7 @@ export class PumpStream {
 
   start(): void {
     this.connect();
-    this.watchdog = setInterval(() => this.watch(), 1_000);
+    this.watchdog = setInterval(() => this.watch(), 500);
   }
 
   stop(): void {
