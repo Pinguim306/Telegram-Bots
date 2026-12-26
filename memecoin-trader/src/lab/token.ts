@@ -1,5 +1,6 @@
 import type { CreatorInfo } from './creator.js';
 import type { SocialInfo } from './social.js';
+import type { WalletScore } from './wallets.js';
 
 /** Um trade já no formato comum à curve e ao PumpSwap. */
 export interface TapeTrade {
@@ -49,6 +50,8 @@ export interface Features {
   social: SocialInfo | null | undefined;
   /** Mesma convenção de `social`. */
   creator: CreatorInfo | null | undefined;
+  /** Nota da carteira que disparou a decisão; null nos outros gatilhos. */
+  leader: WalletScore | null;
 }
 
 const TOTAL_SUPPLY = 1e9;
@@ -95,6 +98,10 @@ export class TokenState {
     return this.price * TOTAL_SUPPLY * solUsd;
   }
 
+  hasBought(user: string): boolean {
+    return this.buyers.has(user);
+  }
+
   add(t: TapeTrade): void {
     this.firstSlot ??= t.slot;
     this.tradeCount++;
@@ -131,7 +138,7 @@ export class TokenState {
     return found ? found.vSol / found.vTok : 0;
   }
 
-  features(now: number, solUsd: number): Features {
+  features(now: number, solUsd: number, leader: WalletScore | null = null): Features {
     const price = this.price;
     const change = (sec: number): number => {
       const before = this.priceAt(now - sec);
@@ -171,6 +178,7 @@ export class TokenState {
       graduated: this.graduatedTs !== null,
       social: this.social,
       creator: this.creatorInfo,
+      leader,
     };
   }
 }

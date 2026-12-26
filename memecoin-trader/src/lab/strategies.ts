@@ -7,7 +7,9 @@ export type Trigger =
   /** Primeira vez que o market cap cruza este valor, ainda na curve. */
   | { kind: 'mcap'; usd: number }
   /** Segundos depois de graduar para o PumpSwap. */
-  | { kind: 'graduou'; sec: number };
+  | { kind: 'graduou'; sec: number }
+  /** 1ª compra, ainda na curve, de uma carteira entre as `topPct`% melhores com `minTokens`+ avaliados. */
+  | { kind: 'carteira'; minTokens: number; topPct: number };
 
 export interface Strategy {
   id: string;

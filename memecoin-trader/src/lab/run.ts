@@ -8,6 +8,7 @@ import { readSocial } from './social.js';
 import type { Strategy } from './strategies.js';
 import { LabStore } from './store.js';
 import { PumpStream } from './stream.js';
+import { FORGET_SEC, WalletBook } from './wallets.js';
 
 export interface LabRow {
   strategy: Strategy;
@@ -53,6 +54,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
     solUsd: () => solUsd,
     readSocial: (uri, ts) => readSocial(uri, ts),
     readCreator: (creator, mint, ts) => readCreator(creator, mint, ts),
+    wallets: new WalletBook(store.wallets()),
     onClose: (trade) => {
       store.save(trade);
       log.info(
@@ -72,6 +74,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
     status: () => ({
       watching: lab.watching,
       open: lab.openCount,
+      wallets: lab.wallets.size,
       transactions: stream.transactions,
       lostPct: Number(stream.lostPct.toFixed(2)),
       ...lab.counts,
@@ -85,6 +88,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
   const persist = (): void => {
     const now = Date.now() / 1000;
     store.touchSession(session, now, ((now - started) * stream.lostPct) / 100);
+    store.saveWallets(lab.wallets.takeChanged(), now - FORGET_SEC);
   };
   stream.start();
   // O relógio anda mesmo sem trades: é o que fecha posição em token parado.
@@ -98,6 +102,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
         acompanhando: lab.watching,
         graduados: lab.counts.graduated,
         posicoes: lab.openCount,
+        carteirasAvaliadas: lab.wallets.size,
         redesLidas: lab.counts.social,
         redesFalhas: lab.counts.socialFailed,
         criadorFalhas: lab.counts.creatorFailed,

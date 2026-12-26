@@ -4,8 +4,9 @@ import type { CreatorInfo } from './creator.js';
 import type { PumpEvent } from './events.js';
 import type { SocialInfo } from './social.js';
 import type { Strategy, Trigger } from './strategies.js';
-import { TokenState, type Features } from './token.js';
-import { VirtualPosition, type ExitReason } from './virtual.js';
+import { TokenState, type Features, type TapeTrade } from './token.js';
+import { VirtualPosition, type ExitReason, type ExitRule } from './virtual.js';
+import { COPY_EXIT, WalletBook, type WalletScore } from './wallets.js';
 
 /** Da decisão à compra confirmada: análise + envio, medido no bot real. */
 export const BUY_DELAY_SEC = 4;
@@ -20,6 +21,10 @@ const LOOKUP_MIN_TRADES = 5;
 const MIN_TRADES_TO_JUDGE = 6;
 const IDLE_SEC = 15 * 60;
 const SWEEP_SEC = 60;
+/** Compra de carteira que vale copiar: valor mínimo, nem no bloco do lançamento nem em token velho. */
+const COPY_MIN_SOL = 0.05;
+const COPY_MIN_AGE_SEC = 5;
+const COPY_MAX_AGE_SEC = 30 * 60;
 /** Posição atravessada por um buraco maior que este na fita não conta. */
 const MAX_GAP_SEC = 30;
 
@@ -42,6 +47,8 @@ export interface LabDeps {
   solUsd(): number | null;
   readSocial(uri: string, createdTs: number): Promise<SocialInfo | null>;
   readCreator(creator: string, mint: string, createdTs: number): Promise<CreatorInfo | null>;
+  /** Notas já aprendidas em execuções anteriores. */
+  wallets?: WalletBook;
   onClose(trade: ClosedTrade): void;
   log: Logger;
 }
@@ -99,7 +106,7 @@ const before = (a: Job, b: Job): boolean => a.at < b.at || (a.at === b.at && a.s
 const CURVE_K = 30 * 1_073_000_000;
 const isPlainSolCurve = (vSol: number, vTok: number): boolean => Math.abs((vSol * vTok) / CURVE_K - 1) < 0.02;
 
-const triggerKey = (t: Trigger): string => `${t.kind}:${t.kind === 'mcap' ? t.usd : t.sec}`;
+const triggerKey = (t: Trigger): string => JSON.stringify(Object.entries(t).sort());
 
 /**
  * Roda todas as estratégias virtuais sobre a mesma fita. O relógio é o da fita:
@@ -113,16 +120,22 @@ export class Lab {
   private readonly agenda = new Agenda();
   private readonly groups = new Map<string, { trigger: Trigger; strategies: Strategy[] }>();
   private readonly mcapGroups: { usd: number; key: string }[] = [];
-  /** Gatilhos de market cap que cada token já disparou. */
+  private readonly walletGroups: { minTokens: number; topPct: number; key: string }[] = [];
+  /** Gatilhos de market cap e de carteira que cada token já disparou. */
   private readonly crossed = new Map<string, Set<string>>();
   private readonly openByMint = new Map<string, number>();
+  /** Quem comprou cada token no segundo corrente: uma cópia virtual serve a todos. */
+  private readonly copying = new Map<string, { sec: number; users: string[] }>();
+  readonly wallets: WalletBook;
   private lastEventTs = 0;
   private gaps: { from: number; to: number }[] = [];
   /** Relógio da fita: nunca anda para trás. */
   now = 0;
+  openCount = 0;
   readonly counts = { tokens: 0, trades: 0, graduated: 0, social: 0, socialFailed: 0, creatorFailed: 0, discarded: 0 };
 
   constructor(private readonly deps: LabDeps) {
+    this.wallets = deps.wallets ?? new WalletBook();
     for (const s of deps.strategies) {
       const key = triggerKey(s.trigger);
       const group = this.groups.get(key) ?? { trigger: s.trigger, strategies: [] };
@@ -131,13 +144,10 @@ export class Lab {
       if (s.trigger.kind === 'mcap' && group.strategies.length === 1) {
         this.mcapGroups.push({ usd: s.trigger.usd, key });
       }
+      if (s.trigger.kind === 'carteira' && group.strategies.length === 1) {
+        this.walletGroups.push({ minTokens: s.trigger.minTokens, topPct: s.trigger.topPct, key });
+      }
     }
-  }
-
-  get openCount(): number {
-    let n = 0;
-    for (const v of this.openByMint.values()) n += v;
-    return n;
   }
 
   get watching(): number {
@@ -199,7 +209,7 @@ export class Lab {
     }
   }
 
-  private onTrade(mint: string, trade: Parameters<TokenState['add']>[0]): void {
+  private onTrade(mint: string, trade: TapeTrade): void {
     const token = this.tokens.get(mint);
     if (!token || !(trade.vTok > 0) || !(trade.vSol > 0)) return;
     if (!trade.amm && !isPlainSolCurve(trade.vSol, trade.vTok)) {
@@ -207,19 +217,55 @@ export class Lab {
       return;
     }
     this.counts.trades++;
+    const firstBuy = trade.buy && !token.hasBought(trade.user);
     token.add(trade);
     if (token.social === undefined && trade.ts - token.birth.ts >= LOOKUP_AT_SEC) this.lookUp(token);
-    if (trade.amm || this.mcapGroups.length === 0) return;
+    if (trade.amm) return;
+    if (firstBuy && this.walletGroups.length > 0) this.onFirstBuy(token, trade);
+    if (this.mcapGroups.length === 0) return;
     const solUsd = this.deps.solUsd();
     if (solUsd === null || trade.ts - token.birth.ts < LOOKUP_AT_SEC) return;
     const mcap = token.mcapUsd(solUsd);
     for (const { usd, key } of this.mcapGroups) {
-      if (mcap < usd) continue;
-      const done = this.crossed.get(mint) ?? new Set<string>();
-      if (done.has(key)) continue;
-      this.crossed.set(mint, done.add(key));
-      this.judge(token, this.groups.get(key)!.strategies, trade.ts);
+      if (mcap >= usd && this.firstTime(mint, key)) this.judge(token, this.groups.get(key)!.strategies, trade.ts);
     }
+  }
+
+  private firstTime(mint: string, key: string): boolean {
+    const done = this.crossed.get(mint) ?? new Set<string>();
+    if (done.has(key)) return false;
+    this.crossed.set(mint, done.add(key));
+    return true;
+  }
+
+  /** Dá nota a toda carteira que compra e dispara as estratégias que copiam as melhores. */
+  private onFirstBuy(token: TokenState, trade: TapeTrade): void {
+    const { mint, creator, ts: birth } = token.birth;
+    const age = trade.ts - birth;
+    if (trade.sol < COPY_MIN_SOL || trade.user === creator || token.tradeCount < MIN_TRADES_TO_JUDGE) return;
+    if (age < COPY_MIN_AGE_SEC || age > COPY_MAX_AGE_SEC) return;
+
+    for (const { minTokens, topPct, key } of this.walletGroups) {
+      if (!this.wallets.isTop(trade.user, minTokens, topPct, trade.ts) || !this.firstTime(mint, key)) continue;
+      this.judge(token, this.groups.get(key)!.strategies, trade.ts, this.wallets.score(trade.user));
+    }
+
+    const sec = Math.floor(trade.ts);
+    const batch = this.copying.get(mint);
+    if (batch?.sec === sec) {
+      batch.users.push(trade.user);
+      return;
+    }
+    const users = [trade.user];
+    this.copying.set(mint, { sec, users });
+    this.hold(mint, 1);
+    this.agenda.push(trade.ts + BUY_DELAY_SEC, (at) =>
+      this.track(token, BASE_SIZE_SOL, COPY_EXIT, at, (position, _reason, exitTs) => {
+        this.hold(mint, -1);
+        if (this.sawGap(position.entryTs, exitTs)) return;
+        for (const user of users) this.wallets.record(user, position.pnlPct, exitTs);
+      }),
+    );
   }
 
   private onPool(pool: string, mint: string, ts: number): void {
@@ -267,16 +313,23 @@ export class Lab {
       .catch(() => this.counts.socialFailed++);
   }
 
-  private judge(token: TokenState, strategies: readonly Strategy[], at: number): void {
+  private judge(token: TokenState, strategies: readonly Strategy[], at: number, leader: WalletScore | null = null): void {
     const solUsd = this.deps.solUsd();
     if (solUsd === null || token.tradeCount < MIN_TRADES_TO_JUDGE) return;
-    const features = token.features(at, solUsd);
+    const features = token.features(at, solUsd, leader);
     for (const strategy of strategies) {
       if (!strategy.accept(features)) continue;
       const size = BASE_SIZE_SOL * (strategy.size?.(features) ?? 1);
       if (!(size > 0)) continue;
       this.hold(token.birth.mint, 1);
-      this.agenda.push(at + BUY_DELAY_SEC, (t) => this.buy(token, strategy, features, size, t));
+      this.openCount++;
+      this.agenda.push(at + BUY_DELAY_SEC, (t) =>
+        this.track(token, size, strategy.exit, t, (position, reason, exitTs) => {
+          this.hold(token.birth.mint, -1);
+          this.openCount--;
+          this.close(token, strategy, features, position, reason, exitTs);
+        }),
+      );
     }
   }
 
@@ -286,8 +339,15 @@ export class Lab {
     else this.openByMint.delete(mint);
   }
 
-  private buy(token: TokenState, strategy: Strategy, features: Features, size: number, at: number): void {
-    const position = new VirtualPosition(at, size, token.last!, strategy.exit);
+  /** Compra agora e acompanha até a saída. */
+  private track(
+    token: TokenState,
+    size: number,
+    rule: ExitRule,
+    at: number,
+    done: (position: VirtualPosition, reason: ExitReason, exitTs: number) => void,
+  ): void {
+    const position = new VirtualPosition(at, size, token.last!, rule);
     const check = (t: number): void => {
       const order = position.check(t, token.last!);
       if (!order) {
@@ -295,15 +355,16 @@ export class Lab {
         return;
       }
       this.agenda.push(t + SELL_DELAY_SEC, (sellAt) => {
-        if (!position.sell(token.last!, order.pct)) {
-          this.agenda.push(sellAt + CHECK_SEC, check);
-          return;
-        }
-        this.hold(token.birth.mint, -1);
-        this.close(token, strategy, features, position, order.reason, sellAt);
+        if (position.sell(token.last!, order.pct)) done(position, order.reason, sellAt);
+        else this.agenda.push(sellAt + CHECK_SEC, check);
       });
     };
     this.agenda.push(at + CHECK_SEC, check);
+  }
+
+  /** Sem fita não há preço: a saída teria usado um valor velho. */
+  private sawGap(entryTs: number, exitTs: number): boolean {
+    return this.gaps.some((g) => g.to > entryTs - BUY_DELAY_SEC && g.from < exitTs);
   }
 
   private close(
@@ -314,8 +375,7 @@ export class Lab {
     reason: ExitReason,
     at: number,
   ): void {
-    // Sem fita não há preço: a saída teria usado um valor velho.
-    if (this.gaps.some((g) => g.to > position.entryTs - BUY_DELAY_SEC && g.from < at)) {
+    if (this.sawGap(position.entryTs, at)) {
       this.counts.discarded++;
       return;
     }
@@ -341,7 +401,9 @@ export class Lab {
       if (at - lastSeen < IDLE_SEC || this.openByMint.has(mint)) continue;
       this.tokens.delete(mint);
       this.crossed.delete(mint);
+      this.copying.delete(mint);
     }
+    this.wallets.forget(at);
     for (const [pool, mint] of this.pools) if (!this.tokens.has(mint)) this.pools.delete(pool);
     this.gaps = this.gaps.filter((g) => at - g.to < 6 * 3600);
     this.agenda.push(at + SWEEP_SEC, (t) => this.sweep(t));

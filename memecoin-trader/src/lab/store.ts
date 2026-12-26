@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import type { ClosedTrade } from './engine.js';
 import type { Outcome } from './report.js';
+import type { WalletRow } from './wallets.js';
 
 /**
  * Banco do laboratório, separado do banco do bot: apagar um não mexe no outro,
@@ -39,6 +40,13 @@ export class LabStore {
         last_ts  REAL NOT NULL,
         gap_sec  REAL NOT NULL DEFAULT 0
       );
+      -- Notas das carteiras: sem isto, cada reinício começaria a aprender do zero.
+      CREATE TABLE IF NOT EXISTS wallets (
+        wallet  TEXT PRIMARY KEY,
+        tokens  INTEGER NOT NULL,
+        sum_pct REAL NOT NULL,
+        last_ts REAL NOT NULL
+      ) WITHOUT ROWID;
     `);
   }
 
@@ -72,6 +80,23 @@ export class LabStore {
          FROM trades ORDER BY exit_ts DESC LIMIT ?`,
       )
       .all(limit) as ReturnType<LabStore['recent']>;
+  }
+
+  wallets(): WalletRow[] {
+    return this.db
+      .prepare('SELECT wallet, tokens, sum_pct AS sumPct, last_ts AS lastTs FROM wallets')
+      .all() as WalletRow[];
+  }
+
+  saveWallets(rows: readonly WalletRow[], forgetBefore: number): void {
+    const put = this.db.prepare(
+      `INSERT INTO wallets (wallet, tokens, sum_pct, last_ts) VALUES (?, ?, ?, ?)
+       ON CONFLICT (wallet) DO UPDATE SET tokens = excluded.tokens, sum_pct = excluded.sum_pct, last_ts = excluded.last_ts`,
+    );
+    this.db.transaction(() => {
+      for (const r of rows) put.run(r.wallet, r.tokens, r.sumPct, r.lastTs);
+      this.db.prepare('DELETE FROM wallets WHERE last_ts < ?').run(forgetBefore);
+    })();
   }
 
   startSession(ts: number): number {
