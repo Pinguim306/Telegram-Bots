@@ -13,14 +13,14 @@ export const FEE = 0.0125;
 /** Taxa de rede + prioridade por ordem (medida nos trades reais). */
 export const NETWORK_FEE_SOL = 0.0002;
 
-export function buyTokens(r: Reserves, sol: number): number {
-  const net = Math.max(0, sol - NETWORK_FEE_SOL) * (1 - FEE);
+export function buyTokens(r: Reserves, sol: number, fee = FEE): number {
+  const net = Math.max(0, sol - NETWORK_FEE_SOL) * (1 - fee);
   return (r.vTok * net) / (r.vSol + net);
 }
 
-export function sellSol(r: Reserves, tokens: number): number {
+export function sellSol(r: Reserves, tokens: number, fee = FEE): number {
   const gross = (r.vSol * tokens) / (r.vTok + tokens);
-  return Math.max(0, gross * (1 - FEE) - NETWORK_FEE_SOL);
+  return Math.max(0, gross * (1 - fee) - NETWORK_FEE_SOL);
 }
 
 export interface ExitRule {

@@ -47,10 +47,15 @@ export class LabStore {
         sum_pct REAL NOT NULL,
         last_ts REAL NOT NULL
       ) WITHOUT ROWID;
+      -- O que precisa sobreviver a um reinício e não é resultado, em JSON.
+      CREATE TABLE IF NOT EXISTS state (
+        key  TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+      ) WITHOUT ROWID;
     `);
   }
 
-  save(t: ClosedTrade): void {
+  save(t: ClosedTrade<object>): void {
     this.db
       .prepare(
         `INSERT OR IGNORE INTO trades
@@ -72,14 +77,28 @@ export class LabStore {
       .all(strategy, rev) as Outcome[];
   }
 
-  recent(limit: number): (Outcome & { strategy: string; symbol: string; exitTs: number; reason: string })[] {
+  /** Últimos trades fechados, de todas as estratégias ou só das citadas. */
+  recent(
+    limit: number,
+    only?: readonly string[],
+  ): (Outcome & { strategy: string; symbol: string; exitTs: number; reason: string })[] {
+    const where = only ? `WHERE strategy IN (${only.map(() => '?').join(', ')})` : '';
     return this.db
       .prepare(
         `SELECT strategy, symbol, mint, entry_ts AS entryTs, exit_ts AS exitTs, size_sol AS sizeSol,
                 pnl_sol AS pnlSol, pnl_pct AS pnlPct, reason
-         FROM trades ORDER BY exit_ts DESC LIMIT ?`,
+         FROM trades ${where} ORDER BY exit_ts DESC LIMIT ?`,
       )
-      .all(limit) as ReturnType<LabStore['recent']>;
+      .all(...(only ?? []), limit) as ReturnType<LabStore['recent']>;
+  }
+
+  readState<T>(key: string): T | null {
+    const row = this.db.prepare('SELECT json FROM state WHERE key = ?').get(key) as { json: string } | undefined;
+    return row ? (JSON.parse(row.json) as T) : null;
+  }
+
+  writeState(key: string, value: unknown): void {
+    this.db.prepare('INSERT OR REPLACE INTO state (key, json) VALUES (?, ?)').run(key, JSON.stringify(value));
   }
 
   wallets(): WalletRow[] {

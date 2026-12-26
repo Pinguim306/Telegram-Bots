@@ -11,19 +11,24 @@ export type Trigger =
   /** 1ª compra, ainda na curve, de uma carteira entre as `topPct`% melhores com `minTokens`+ avaliados. */
   | { kind: 'carteira'; minTokens: number; topPct: number };
 
-export interface Strategy {
+/** O que a página e o relatório precisam saber de uma estratégia. */
+export interface StrategyInfo {
   id: string;
   /** Aumente ao mudar qualquer regra: resultado antigo não se mistura com o novo. */
   rev: number;
   name: string;
   why: string;
+  /** Mesma entrada SEM o filtro: é contra ela que o filtro prova que serve. */
+  control?: string;
+}
+
+/** Estratégia decidida pela fita, em segundos ou minutos. As de muitas horas ficam em `operated.ts`. */
+export interface Strategy extends StrategyInfo {
   trigger: Trigger;
   accept(f: Features): boolean;
   /** Multiplicador do tamanho padrão. Ausente = sempre 1. */
   size?(f: Features): number;
   exit: ExitRule;
-  /** Mesma entrada SEM o filtro: é contra ela que o filtro prova que serve. */
-  control?: string;
 }
 
 /** Dentro de cada família a saída é a mesma: assim só a ENTRADA muda. */

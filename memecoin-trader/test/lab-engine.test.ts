@@ -317,6 +317,13 @@ describe('banco e página', () => {
     expect(store.outcomes('s', 2).map((o) => o.pnlPct)).toEqual([-5]);
   });
 
+  it('guarda estado entre execuções', () => {
+    expect(store.readState('x')).toBeNull();
+    store.writeState('x', { a: 1 });
+    store.writeState('x', { a: 2 });
+    expect(store.readState('x')).toEqual({ a: 2 });
+  });
+
   it('soma as horas observadas sem os buracos', () => {
     const id = store.startSession(T0);
     store.touchSession(id, T0 + 7200, 1800);
@@ -329,14 +336,20 @@ describe('banco e página', () => {
     const server = await startLabPage(0, {
       report: () => ({ hours: 1, rows: [{ strategy: s, stats: strategyStats(store.outcomes('s', 1)) }] }),
       recent: () => store.recent(5),
+      robots: () => ({ tracked: [], closed: store.recent(5, ['robo']) }),
       status: () => ({ open: 0 }),
     });
     const { port } = server.address() as { port: number };
     const base = `http://127.0.0.1:${port}`;
     try {
-      const body = (await (await fetch(`${base}/api/lab`)).json()) as { strategies: { stats: { n: number } }[]; recent: unknown[] };
+      const body = (await (await fetch(`${base}/api/lab`)).json()) as {
+        strategies: { stats: { n: number } }[];
+        recent: unknown[];
+        robots: { closed: unknown[] };
+      };
       expect(body.strategies[0]!.stats.n).toBe(1);
       expect(body.recent).toHaveLength(1);
+      expect(body.robots.closed).toHaveLength(0);
       expect((await fetch(`${base}/api/lab`, { headers: { origin: 'http://site.example' } })).status).toBe(403);
       const post = await fetch(`${base}/api/lab`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
       expect(post.status).toBe(405);
