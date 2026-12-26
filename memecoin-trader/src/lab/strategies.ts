@@ -101,7 +101,8 @@ export const STRATEGIES: readonly Strategy[] = [
     name: 'Qualquer token recém-graduado',
     why: 'Compra 1 minuto depois de ir para o PumpSwap e segura 15, sem filtro.',
     trigger: GRADUATED,
-    accept: () => true,
+    // Mesmos tokens que os filtros conseguem julgar: senão a comparação não é justa.
+    accept: (f) => f.social != null,
     exit: AFTER_GRADUATION,
   },
   {
@@ -128,7 +129,7 @@ export const STRATEGIES: readonly Strategy[] = [
     id: 'graduou-trailing',
     rev: 1,
     name: 'Graduado sem post recente, vende se cair 20% do topo',
-    why: 'Mesma entrada, sem esperar 15 minutos. Na fita trade a trade perdeu menos, mas não deu lucro.',
+    why: 'Mesma entrada, sem esperar 15 minutos. Pareceu perder menos em poucos tokens: falta confirmar.',
     trigger: GRADUATED,
     accept: noFreshPost,
     exit: TRAILING,

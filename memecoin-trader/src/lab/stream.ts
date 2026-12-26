@@ -1,5 +1,5 @@
 import type { Logger } from '../log.js';
-import { eventsFromLogs, PUMP_PROGRAM, WSOL, type PumpEvent } from './events.js';
+import { eventsFromLogs, isGraduation, PUMP_PROGRAM, type PumpEvent } from './events.js';
 
 /** O subconjunto de WebSocket que usamos (o global do Node não está nas libs). */
 export interface WsLike {
@@ -236,7 +236,8 @@ export class PumpStream {
     this.transactions++;
     const now = Date.now();
     for (const event of eventsFromLogs(value.logs ?? [])) {
-      if (event.kind === 'pool' && event.quote === WSOL && !this.pools.has(event.pool)) {
+      if (event.kind === 'pool' && !isGraduation(event)) continue;
+      if (event.kind === 'pool' && !this.pools.has(event.pool)) {
         this.pools.set(event.pool, now);
         for (const conn of [this.current, this.incoming]) this.subscribe(conn?.socket ?? null, event.pool);
       }

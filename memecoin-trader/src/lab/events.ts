@@ -1,4 +1,5 @@
 import bs58 from 'bs58';
+import { canonicalPoolAddress } from '../chains/solana/pumpprice.js';
 
 /**
  * Eventos do pump.fun e do PumpSwap, decodificados dos logs das transações.
@@ -19,6 +20,13 @@ export type PumpEvent =
   | { kind: 'pool'; pool: string; mint: string; quote: string }
   /** Trade no PumpSwap (token graduado). Reservas também DEPOIS do trade. */
   | { kind: 'ammTrade'; pool: string; buy: boolean; sol: number; tokens: number; user: string; vSol: number; vTok: number };
+
+/**
+ * Qualquer um pode criar um pool para qualquer token, em qualquer moeda. Só o
+ * endereço oficial, em SOL, significa que o token graduou.
+ */
+export const isGraduation = (e: Extract<PumpEvent, { kind: 'pool' }>): boolean =>
+  e.pool === canonicalPoolAddress(e.mint).toBase58();
 
 /** Primeiros 8 bytes de cada evento (sha256("event:Nome"), convenção do Anchor). */
 const CREATE = '1b72a94ddeeb6376';

@@ -211,11 +211,14 @@ export class Lab {
 
   private onTrade(mint: string, trade: TapeTrade): void {
     const token = this.tokens.get(mint);
-    if (!token || !(trade.vTok > 0) || !(trade.vSol > 0)) return;
+    if (!token) return;
+    // Curve em outra moeda traz reserva ZERO em SOL: tem que cair aqui, e não na
+    // checagem de trade inválido, senão o token segue vivo até "graduar".
     if (!trade.amm && !isPlainSolCurve(trade.vSol, trade.vTok)) {
       if (!this.openByMint.has(mint)) this.tokens.delete(mint);
       return;
     }
+    if (!(trade.vTok > 0) || !(trade.vSol > 0)) return;
     this.counts.trades++;
     const firstBuy = trade.buy && !token.hasBought(trade.user);
     token.add(trade);

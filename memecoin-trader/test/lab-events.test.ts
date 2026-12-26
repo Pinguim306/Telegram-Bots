@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import pino from 'pino';
-import { decodePumpEvent, eventsFromLogs, PUMP_PROGRAM, WSOL, type PumpEvent } from '../src/lab/events.js';
+import { decodePumpEvent, eventsFromLogs, isGraduation, PUMP_PROGRAM, WSOL, type PumpEvent } from '../src/lab/events.js';
 import { PumpStream, type WsLike } from '../src/lab/stream.js';
 
 /** Capturados da rede em 26/12/2026: um evento real de cada tipo. */
@@ -55,6 +55,15 @@ describe('eventos do pump.fun', () => {
       mint: WSOL,
       quote: 'BwhXUkrftfYg2PgPcRNuXqb5Hpi3mvWD5ePgm4PR8ez9',
     });
+  });
+
+  it('só o pool oficial em SOL conta como graduação', () => {
+    const mint = 'A6KXRqzFwMoeLQA7GWLeY3pArHYKaJV8XUVHp1eWWTPb';
+    const official = '83gny1uEyZ1ijGX5ankTQtUTHH2ujVoSkB2CdHNP9trz';
+    expect(isGraduation({ kind: 'pool', mint, pool: official, quote: WSOL })).toBe(true);
+    // Token cotado em outra moeda: o pool existe, mas não é o oficial em SOL.
+    expect(isGraduation({ kind: 'pool', mint: 'A3phhhpQbK6B1N4v35uDbd14tjZ5bcdiuEyxZdV2pump', pool: 'FXA6R5eiAkcpCBc8gUpbg8wncwfLL7RH5NGBkhAwcVnM', quote: 'X' })).toBe(false);
+    expect(isGraduation(decode(POOL) as Extract<PumpEvent, { kind: 'pool' }>)).toBe(false);
   });
 
   it('no PumpSwap, traz as reservas para depois do trade', () => {

@@ -177,6 +177,17 @@ describe('Lab', () => {
     expect(closed).toHaveLength(0);
   });
 
+  it('curve com reserva zero em SOL (outra moeda) não vira graduação', () => {
+    const { lab } = make([strategy({ trigger: { kind: 'graduou', sec: 60 } })]);
+    create(lab);
+    for (let i = 0; i < 10; i++) trade(lab, T0 + 2 + i, 0, { vSol: 0, vTok: 9e8 });
+    lab.onEvent({ kind: 'pool', pool: 'P', mint: 'M', quote: 'X' }, T0 + 50, 1);
+    lab.onEvent({ kind: 'ammTrade', pool: 'P', buy: true, sol: 1, tokens: 1e6, user: 'z', vSol: 30_000, vTok: 2e5 }, T0 + 51, 1);
+    lab.advance(T0 + 1000);
+    expect(lab.counts.graduated).toBe(0);
+    expect(closed).toHaveLength(0);
+  });
+
   it('descarta a posição atravessada por um buraco na fita', () => {
     const { lab } = make([strategy({ exit: { maxSec: 120 } })]);
     create(lab);
