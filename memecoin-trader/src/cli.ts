@@ -43,6 +43,10 @@ import { fetchGoPlusSecurity } from './datasources/goplus.js';
 import { PumpPortalFeed } from './datasources/pumpportal.js';
 import { fetchRugcheck } from './datasources/rugcheck.js';
 import { cachedSource, TraderEngine, type Sources } from './engine.js';
+import { buildReport, runLab } from './lab/run.js';
+import { MIN_DAYS, MIN_TRADES } from './lab/report.js';
+import { LabStore } from './lab/store.js';
+import { STRATEGIES } from './lab/strategies.js';
 import { startDashboard } from './server.js';
 import { ageMin, cleanLabel, pct, price, shortAddr, sol, table, usd } from './format.js';
 import { logger } from './log.js';
@@ -67,6 +71,9 @@ Comandos:
   history [n]             Últimas n posições fechadas (padrão: 20) e totais
   replay [horas]          Simula, com velas reais, o que as decisões do funil
                           teriam rendido (padrão: últimas 24h) — calibração com número
+  lab                     Modo de teste: várias estratégias virtuais nos mesmos tokens,
+                          em tempo real, sem ordem nenhuma (página em localhost:3879)
+  lab report              Resultado de cada estratégia até agora
   paper-reset             Zera o caixa simulado do modo paper
   doctor                  Valida config, RPC, Jupiter, fontes de dados e carteira
 
@@ -602,6 +609,54 @@ async function cmdReplay(args: string[]): Promise<void> {
   }
 }
 
+/** Ao lado do painel da Solana (3877) e do da BSC (3878). */
+const LAB_PORT = 3879;
+
+async function cmdLab(args: string[]): Promise<void> {
+  // Nada de carteira nem de broker aqui: o laboratório não tem como enviar ordem.
+  const env = loadEnv();
+  const store = new LabStore(env.dataDir);
+  try {
+    if (args[0] === 'report') return printLabReport(store);
+    if (args[0] !== undefined) throw new Error(`Não conheço "lab ${args[0]}". Use "lab" ou "lab report".`);
+    const stop = new AbortController();
+    const onSignal = (): void => {
+      if (stop.signal.aborted) process.exit(130);
+      logger.info('Encerrando o laboratório — posições virtuais abertas são descartadas');
+      stop.abort();
+    };
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    await runLab({ store, strategies: STRATEGIES, wsUrl: env.labWsUrl, port: LAB_PORT, log: logger }, stop.signal);
+    printLabReport(store);
+  } finally {
+    store.close();
+  }
+  process.exit(0);
+}
+
+function printLabReport(store: LabStore): void {
+  const { hours, rows } = buildReport(store, STRATEGIES);
+  console.log(`\nLaboratório: ${hours.toFixed(1)}h de mercado observadas\n`);
+  console.log(
+    table(
+      rows.map(({ strategy, stats: s }) => [
+        strategy.name,
+        String(s.n),
+        s.n ? `${s.winRatePct.toFixed(0)}%` : '—',
+        s.n ? pct(s.returnPct, 1) : '—',
+        s.n > 1 ? `${pct(s.returnCi[0], 0)} a ${pct(s.returnCi[1], 0)}` : '—',
+        s.n ? sol(s.pnlSol) : '—',
+        s.verdict,
+      ]),
+      ['Estratégia', 'Trades', 'Acerto', 'Retorno médio', 'Margem 95%', 'PnL(SOL)', 'Situação'],
+    ),
+  );
+  console.log(
+    `\nSó vale como aprovada com ${MIN_TRADES}+ trades em ${MIN_DAYS}+ dias e margem toda acima de zero.`,
+  );
+}
+
 async function cmdHistory(args: string[]): Promise<void> {
   const limit = args[0] ? Number(args[0]) : 20;
   const ctx = await buildCtx();
@@ -875,6 +930,8 @@ async function main(): Promise<void> {
       return cmdHistory(rest);
     case 'replay':
       return cmdReplay(rest);
+    case 'lab':
+      return cmdLab(rest);
     case 'paper-reset':
       return cmdPaperReset();
     case 'doctor':

@@ -65,6 +65,8 @@ npm run trader -- buy <mint> <sol> [--force]
 npm run trader -- sell <mint|all> [pct]
 npm run trader -- history [n]  # posições fechadas + win rate
 npm run trader -- replay [h]   # simula o que as decisões do funil teriam rendido
+npm run trader -- lab          # modo de teste: compara estratégias sem enviar ordem
+npm run trader -- lab report   # resultado de cada estratégia até agora
 npm run trader -- paper-reset  # zera o caixa simulado
 npm run trader -- doctor
 ```
@@ -85,6 +87,41 @@ que o bot pensaria dele.
   da ordem do alvo de lucro, o trade nasce perdido. É o número que estava escondido.
 - **PnL por motivo de saída**, que mostra onde a banca vaza (foi assim que apareceu que
   `sniper_dump` respondia por 89% do prejuízo).
+
+### `lab` — comparar estratégias antes de arriscar dinheiro
+
+```bash
+npm run trader -- lab          # deixe rodando; página em http://localhost:3879
+npm run trader -- lab report   # a mesma tabela no terminal
+```
+
+O laboratório escuta **todos os trades do pump.fun** em tempo real e roda várias
+estratégias virtuais nos mesmos tokens. Não usa carteira nem broker: o código não tem
+como enviar ordem, mesmo com `TRADER_MODE=live` no `.env`. Pode rodar junto com o bot.
+
+- **Execução realista:** a compra acontece 4s depois da decisão, ao preço daquele momento,
+  com o impacto da própria ordem, 1,25% de taxa por lado e a taxa de rede. As saídas são
+  conferidas a cada 3s e a venda leva mais 1,5s.
+- **Rede social:** lê o metadado do token e, se houver link do X, o post ou o perfil
+  (idade, seguidores, se ainda existe). O bot manda ao fxtwitter só o ID do post ou o nome
+  do perfil. É texto de desconhecido: serve de sinal, nunca de instrução.
+- **Controle:** cada filtro roda ao lado da mesma entrada sem o filtro. Se os dois rendem
+  igual, o filtro não serve.
+- **Situação:** `aprovada` exige 200 trades em 5 dias diferentes, margem toda acima de
+  zero (mais rígida quanto mais estratégias comparadas), lucro nas duas metades do período
+  e lucro sem os 3 melhores trades. Antes disso, um número bonito é só um número bonito.
+
+Os resultados ficam em `data/lab.sqlite`, separado do banco do bot. Ao desligar, as
+posições virtuais abertas são descartadas; o que já fechou continua contando. As
+estratégias ficam em `src/lab/strategies.ts`; ao mudar a regra de uma, aumente o `rev`
+dela para não misturar resultado velho com novo.
+
+O laboratório usa o RPC público da Solana mesmo que você tenha um RPC com chave: são cerca
+de 100 transações por segundo, o que esgotaria a cota de um plano gratuito. Para trocar,
+defina `LAB_WS_URL`. Só funciona na Solana.
+
+**Consumo de internet:** perto de 600 KB/s, ou uns **50 GB por dia** ligado direto. Não use em
+conexão com franquia (celular, 4G). Processador e memória são leves (~15% de um núcleo, ~170 MB).
 
 ### `replay` — calibração com número, não com palpite
 
