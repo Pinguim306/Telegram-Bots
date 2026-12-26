@@ -81,17 +81,19 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
     onClose,
     log,
   });
-  // Listar exige nó com histórico completo; o de reserva só tem o último dia e pareceria "acabou".
-  const listing = createRpc(opts.rpcUrls, { timeoutMs: 20_000 });
-  const reading = createRpc([...opts.rpcUrls, ANALYSIS_FALLBACK_RPC], { timeoutMs: 10_000 });
+  // O nó de reserva responde rápido, mas só guarda o último dia: o que é mais velho vem do seu RPC.
+  // A lista vem sempre dele, porque na reserva ela acabaria cedo sem avisar.
+  const full = createRpc(opts.rpcUrls, { timeoutMs: 20_000 });
+  const recent = createRpc([ANALYSIS_FALLBACK_RPC, ...opts.rpcUrls], { timeoutMs: 10_000 });
   const robots = new OperatedWatch({
     rules,
     since: RULES_SINCE,
     state: store.readState(ROBOTS_KEY),
     save: (state) => store.writeState(ROBOTS_KEY, state),
     history: {
-      migrations: (range) => readMigrations(listing, range),
-      mints: (signature) => readMigratedMints(reading, signature),
+      migrations: (range) => readMigrations(full, range),
+      mints: async (signature) =>
+        (await readMigratedMints(recent, signature)) ?? (await readMigratedMints(full, signature)),
       tokens: readTokens,
       candles: readCandles,
       bigBuys: readBigBuys,

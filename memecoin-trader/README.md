@@ -135,7 +135,7 @@ comprador e derruba tudo em segundos. O teste mede se daria para sair antes.
 
 O laboratório usa o RPC público da Solana mesmo que você tenha um RPC com chave: são cerca
 de 100 transações por segundo, o que esgotaria a cota de um plano gratuito. Para trocar,
-defina `LAB_WS_URL`. Só as regras de robô usam o seu `SOLANA_RPC_URL`, cerca de 2 mil
+defina `LAB_WS_URL`. Só as regras de robô usam o seu `SOLANA_RPC_URL`, cerca de 500
 consultas por dia. Só funciona na Solana.
 
 **Consumo de internet:** perto de 600 KB/s, ou uns **50 GB por dia** ligado direto. Não use em
