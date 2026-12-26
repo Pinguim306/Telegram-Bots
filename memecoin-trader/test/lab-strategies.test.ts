@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { SocialInfo } from '../src/lab/social.js';
 import { STRATEGIES, type Strategy } from '../src/lab/strategies.js';
 import type { Features } from '../src/lab/token.js';
+import { VirtualPosition } from '../src/lab/virtual.js';
 
 const byId = (id: string): Strategy => STRATEGIES.find((s) => s.id === id)!;
 const social = (over: Partial<SocialInfo> = {}): SocialInfo => ({
@@ -14,13 +15,14 @@ const features = (over: Partial<Features> = {}): Features => ({
 } as Features);
 
 describe('estratégias do laboratório', () => {
-  it('ids únicos e todo controle existe, com o mesmo gatilho', () => {
+  it('ids únicos; cada estratégia muda uma coisa só em relação ao controle', () => {
     expect(new Set(STRATEGIES.map((s) => s.id)).size).toBe(STRATEGIES.length);
     for (const s of STRATEGIES) {
       if (!s.control) continue;
       expect(byId(s.control), s.id).toBeDefined();
       expect(byId(s.control).trigger.kind).toBe(s.trigger.kind);
-      expect(byId(s.control).exit).toEqual(s.exit);
+      // Saída diferente só com a mesma entrada: senão não se sabe o que mudou o resultado.
+      if (byId(s.control).accept !== s.accept) expect(byId(s.control).exit, s.id).toEqual(s.exit);
     }
   });
 
@@ -45,6 +47,17 @@ describe('estratégias do laboratório', () => {
     expect(s.accept(features())).toBe(true);
     expect(s.accept(features({ social: social({ kind: 'perfil' }) }))).toBe(false);
     expect(s.accept(features({ linkReuse: 1 }))).toBe(false);
+  });
+
+  it('trailing vende na queda de 20% desde o topo, mesmo sem ter subido', () => {
+    const { exit } = byId('graduou-trailing');
+    const pool = (sol: number) => ({ vSol: sol, vTok: (85 * 206e6) / sol });
+    const p = new VirtualPosition(0, 0.1, pool(85), exit);
+    expect(p.check(3, pool(80))).toBeNull(); // −11%
+    expect(p.check(6, pool(75))).toMatchObject({ reason: 'trailing' }); // −22%
+    const q = new VirtualPosition(0, 0.1, pool(85), exit);
+    expect(q.check(3, pool(120))).toBeNull(); // +99%, ainda abaixo do alvo
+    expect(q.check(6, pool(105))).toMatchObject({ reason: 'trailing' });
   });
 
   it('aposta mais no criador experiente', () => {

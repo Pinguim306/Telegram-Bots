@@ -29,8 +29,12 @@ export interface Strategy {
 /** Dentro de cada família a saída é a mesma: assim só a ENTRADA muda. */
 const SWING: ExitRule = { stopPct: 25, targetPct: 50, maxSec: 600 };
 const AFTER_GRADUATION: ExitRule = { maxSec: 900 };
+/** O alvo é alto de propósito: quem decide a saída é a queda de 20% desde o topo. */
+const TRAILING: ExitRule = { trailActivatePct: 0, trailPct: 20, targetPct: 200, maxSec: 3600 };
 const COPY: Trigger = { kind: 'carteira', minTokens: 5, topPct: 20 };
 /** 1 minuto depois de ir para o PumpSwap. */
+/** Link desconhecido não compra: sem ele não dá para saber se o post é recente. */
+const noFreshPost = (f: Features): boolean => f.social != null && !hasFreshPost(f);
 const GRADUATED: Trigger = { kind: 'graduou', sec: 60 };
 
 /** Depois de graduar, quem lançou menos de 10 perdeu nas duas amostras. Histórico desconhecido conta como pouco. */
@@ -106,7 +110,7 @@ export const STRATEGIES: readonly Strategy[] = [
     name: 'Graduado sem post recente do X',
     why: 'Exclui token ligado a post com menos de 1h: o sinal que mais desabou na análise.',
     trigger: GRADUATED,
-    accept: (f) => f.social != null && !hasFreshPost(f),
+    accept: noFreshPost,
     exit: AFTER_GRADUATION,
     control: 'graduou-controle',
   },
@@ -114,10 +118,20 @@ export const STRATEGIES: readonly Strategy[] = [
     id: 'graduou-experiente',
     rev: 1,
     name: 'Graduado, sem post recente e criador experiente',
-    why: 'O único grupo com média positiva nas duas amostras, ainda com margem que cruza o zero.',
+    why: 'Teve média positiva nas duas amostras, mas quase toda de poucos criadores repetidos. Em teste.',
     trigger: GRADUATED,
-    accept: (f) => f.social != null && !hasFreshPost(f) && isSeasoned(f),
+    accept: (f) => noFreshPost(f) && isSeasoned(f),
     exit: AFTER_GRADUATION,
+    control: 'graduou-sem-post-novo',
+  },
+  {
+    id: 'graduou-trailing',
+    rev: 1,
+    name: 'Graduado sem post recente, vende se cair 20% do topo',
+    why: 'Mesma entrada, sem esperar 15 minutos. Na fita trade a trade perdeu menos, mas não deu lucro.',
+    trigger: GRADUATED,
+    accept: noFreshPost,
+    exit: TRAILING,
     control: 'graduou-sem-post-novo',
   },
   {
@@ -126,7 +140,7 @@ export const STRATEGIES: readonly Strategy[] = [
     name: 'Graduado, com tamanho pelos sinais',
     why: 'Mesmas entradas de "sem post recente", com aposta 2x se o criador é experiente e 0,5x se não é.',
     trigger: GRADUATED,
-    accept: (f) => f.social != null && !hasFreshPost(f),
+    accept: noFreshPost,
     size: (f) => (isSeasoned(f) ? 2 : 0.5),
     exit: AFTER_GRADUATION,
     control: 'graduou-sem-post-novo',
