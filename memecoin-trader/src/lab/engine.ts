@@ -1,5 +1,6 @@
 import type { Logger } from '../log.js';
 import { cleanLabel } from '../format.js';
+import type { CreatorInfo } from './creator.js';
 import type { PumpEvent } from './events.js';
 import type { SocialInfo } from './social.js';
 import type { Strategy, Trigger } from './strategies.js';
@@ -13,9 +14,9 @@ export const CHECK_SEC = 3;
 export const SELL_DELAY_SEC = 1.5;
 export const BASE_SIZE_SOL = 0.1;
 
-/** Só consulta metadado e X de quem mostrou alguma vida: poupa as fontes. */
-const SOCIAL_AT_SEC = 10;
-const SOCIAL_MIN_TRADES = 5;
+/** Só consulta metadado, X e criador de quem mostrou alguma vida: poupa as fontes. */
+const LOOKUP_AT_SEC = 10;
+const LOOKUP_MIN_TRADES = 5;
 const MIN_TRADES_TO_JUDGE = 6;
 const IDLE_SEC = 15 * 60;
 const SWEEP_SEC = 60;
@@ -40,6 +41,7 @@ export interface LabDeps {
   strategies: readonly Strategy[];
   solUsd(): number | null;
   readSocial(uri: string, createdTs: number): Promise<SocialInfo | null>;
+  readCreator(creator: string, mint: string, createdTs: number): Promise<CreatorInfo | null>;
   onClose(trade: ClosedTrade): void;
   log: Logger;
 }
@@ -118,7 +120,7 @@ export class Lab {
   private gaps: { from: number; to: number }[] = [];
   /** Relógio da fita: nunca anda para trás. */
   now = 0;
-  readonly counts = { tokens: 0, trades: 0, graduated: 0, social: 0, socialFailed: 0, discarded: 0 };
+  readonly counts = { tokens: 0, trades: 0, graduated: 0, social: 0, socialFailed: 0, creatorFailed: 0, discarded: 0 };
 
   constructor(private readonly deps: LabDeps) {
     for (const s of deps.strategies) {
@@ -188,7 +190,7 @@ export class Lab {
       creatorLaunches,
     });
     this.tokens.set(e.mint, token);
-    this.agenda.push(ts + SOCIAL_AT_SEC, () => this.loadSocial(token));
+    this.agenda.push(ts + LOOKUP_AT_SEC, () => this.lookUp(token));
     for (const group of this.groups.values()) {
       if (group.trigger.kind !== 'idade') continue;
       this.agenda.push(ts + group.trigger.sec, (at) => {
@@ -206,10 +208,10 @@ export class Lab {
     }
     this.counts.trades++;
     token.add(trade);
-    if (token.social === undefined && trade.ts - token.birth.ts >= SOCIAL_AT_SEC) this.loadSocial(token);
+    if (token.social === undefined && trade.ts - token.birth.ts >= LOOKUP_AT_SEC) this.lookUp(token);
     if (trade.amm || this.mcapGroups.length === 0) return;
     const solUsd = this.deps.solUsd();
-    if (solUsd === null || trade.ts - token.birth.ts < SOCIAL_AT_SEC) return;
+    if (solUsd === null || trade.ts - token.birth.ts < LOOKUP_AT_SEC) return;
     const mcap = token.mcapUsd(solUsd);
     for (const { usd, key } of this.mcapGroups) {
       if (mcap < usd) continue;
@@ -226,7 +228,7 @@ export class Lab {
     token.graduatedTs = ts;
     this.pools.set(pool, mint);
     this.counts.graduated++;
-    this.loadSocial(token);
+    this.lookUp(token);
     for (const group of this.groups.values()) {
       if (group.trigger.kind !== 'graduou') continue;
       this.agenda.push(ts + group.trigger.sec, (at) => {
@@ -235,11 +237,21 @@ export class Lab {
     }
   }
 
-  private loadSocial(token: TokenState): void {
-    if (token.social !== undefined || token.tradeCount < SOCIAL_MIN_TRADES) return;
-    token.social = null; // marca como pedido: uma consulta por token
+  private lookUp(token: TokenState): void {
+    if (token.social !== undefined || token.tradeCount < LOOKUP_MIN_TRADES) return;
+    // Marca como pedido: uma consulta por token.
+    token.social = null;
+    token.creatorInfo = null;
+    const { mint, uri, creator, ts } = token.birth;
     this.deps
-      .readSocial(token.birth.uri, token.birth.ts)
+      .readCreator(creator, mint, ts)
+      .then((info) => {
+        token.creatorInfo = info;
+        if (!info) this.counts.creatorFailed++;
+      })
+      .catch(() => this.counts.creatorFailed++);
+    this.deps
+      .readSocial(uri, ts)
       .then((info) => {
         token.social = info;
         if (!info) {

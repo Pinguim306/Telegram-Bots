@@ -1,3 +1,4 @@
+import type { CreatorInfo } from './creator.js';
 import type { SocialInfo } from './social.js';
 
 /** Um trade já no formato comum à curve e ao PumpSwap. */
@@ -46,6 +47,8 @@ export interface Features {
   graduated: boolean;
   /** undefined = ainda não consultado; null = metadado ou X fora do ar. */
   social: SocialInfo | null | undefined;
+  /** Mesma convenção de `social`. */
+  creator: CreatorInfo | null | undefined;
 }
 
 const TOTAL_SUPPLY = 1e9;
@@ -79,6 +82,7 @@ export class TokenState {
   last: TapeTrade | null = null;
   graduatedTs: number | null = null;
   social: SocialInfo | null | undefined = undefined;
+  creatorInfo: CreatorInfo | null | undefined = undefined;
   linkReuse = 0;
 
   constructor(readonly birth: TokenBirth) {}
@@ -166,6 +170,7 @@ export class TokenState {
       linkReuse: this.linkReuse,
       graduated: this.graduatedTs !== null,
       social: this.social,
+      creator: this.creatorInfo,
     };
   }
 }

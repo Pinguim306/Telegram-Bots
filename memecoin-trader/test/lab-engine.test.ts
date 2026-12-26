@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BUY_DELAY_SEC, CHECK_SEC, Lab, SELL_DELAY_SEC, type ClosedTrade } from '../src/lab/engine.js';
 import { startLabPage } from '../src/lab/page.js';
 import { returnInterval, strategyStats, type Outcome } from '../src/lab/report.js';
+import type { CreatorInfo } from '../src/lab/creator.js';
 import type { SocialInfo } from '../src/lab/social.js';
 import { LabStore } from '../src/lab/store.js';
 import type { Strategy } from '../src/lab/strategies.js';
@@ -85,8 +86,9 @@ describe('Lab', () => {
   let closed: ClosedTrade[];
   const make = (strategies: Strategy[], readSocial = vi.fn(async (): Promise<SocialInfo | null> => SOCIAL)) => {
     closed = [];
-    const lab = new Lab({ strategies, solUsd: () => 60, readSocial, onClose: (t) => closed.push(t), log });
-    return { lab, readSocial };
+    const readCreator = vi.fn(async (): Promise<CreatorInfo | null> => ({ launches: 3, graduated: 1, bestUsd: 90_000 }));
+    const lab = new Lab({ strategies, solUsd: () => 60, readSocial, readCreator, onClose: (t) => closed.push(t), log });
+    return { lab, readSocial, readCreator };
   };
   const create = (lab: Lab, mint = 'M', ts = T0, over: object = {}) =>
     lab.onEvent({ kind: 'create', mint, name: mint, symbol: mint, uri: 'u', creator: 'dev', mayhem: false, ...over }, ts, 100);
@@ -195,6 +197,17 @@ describe('Lab', () => {
     lab.advance(T0 + 300);
     expect(readSocial).toHaveBeenCalledTimes(1);
     expect(closed).toHaveLength(1);
+  });
+
+  it('histórico do criador chega à decisão, consultado uma vez por token', async () => {
+    const { lab, readCreator } = make([strategy({ trigger: { kind: 'idade', sec: 40 }, accept: (f) => (f.creator?.launches ?? 99) < 5 })]);
+    create(lab);
+    warmUp(lab);
+    await vi.waitFor(() => expect(lab.counts.social).toBe(1));
+    lab.advance(T0 + 300);
+    expect(readCreator).toHaveBeenCalledTimes(1);
+    expect(readCreator).toHaveBeenCalledWith('dev', 'M', T0);
+    expect(closed[0]!.features.creator).toEqual({ launches: 3, graduated: 1, bestUsd: 90_000 });
   });
 
   it('esquece tokens parados', () => {

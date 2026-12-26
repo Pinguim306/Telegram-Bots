@@ -1,5 +1,6 @@
 import { fetchNativePriceUsd } from '../datasources/dexscreener.js';
 import type { Logger } from '../log.js';
+import { readCreator } from './creator.js';
 import { Lab } from './engine.js';
 import { startLabPage } from './page.js';
 import { strategyStats, type StrategyStats } from './report.js';
@@ -51,6 +52,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
     strategies,
     solUsd: () => solUsd,
     readSocial: (uri, ts) => readSocial(uri, ts),
+    readCreator: (creator, mint, ts) => readCreator(creator, mint, ts),
     onClose: (trade) => {
       store.save(trade);
       log.info(
@@ -98,6 +100,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
         posicoes: lab.openCount,
         redesLidas: lab.counts.social,
         redesFalhas: lab.counts.socialFailed,
+        criadorFalhas: lab.counts.creatorFailed,
         fitaPerdidaPct: Number(stream.lostPct.toFixed(2)),
         recebidoMB: Math.round(stream.bytes / 1e6),
       },
