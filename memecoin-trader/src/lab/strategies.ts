@@ -33,7 +33,7 @@ const COPY: Trigger = { kind: 'carteira', minTokens: 5, topPct: 20 };
 /** 1 minuto depois de ir para o PumpSwap. */
 const GRADUATED: Trigger = { kind: 'graduou', sec: 60 };
 
-/** Estreante e quem lançou pouco perderam em toda amostra; histórico desconhecido conta como estreante. */
+/** Depois de graduar, quem lançou menos de 10 perdeu nas duas amostras. Histórico desconhecido conta como pouco. */
 const isSeasoned = (f: Features): boolean => (f.creator?.launches ?? 0) >= 10;
 /** Post com menos de 1h AGORA: o token nasceu em cima da notícia e murcha com ela. */
 const hasFreshPost = (f: Features): boolean =>
@@ -66,7 +66,7 @@ export const STRATEGIES: readonly Strategy[] = [
     id: 'minuto-filtrado',
     rev: 1,
     name: '1 minuto, criador experiente e link limpo',
-    why: 'Exclui criador com menos de 10 lançamentos, link só de perfil do X e link repetido.',
+    why: 'Exclui criador com menos de 10 lançamentos, link de perfil do X e link repetido. Não se confirmou na análise: segue em teste.',
     trigger: { kind: 'idade', sec: 60 },
     accept: (f) => isSeasoned(f) && f.social != null && !hasWeakLink(f),
     exit: SWING,
@@ -85,21 +85,11 @@ export const STRATEGIES: readonly Strategy[] = [
     id: 'copia',
     rev: 1,
     name: 'Copiar as melhores carteiras',
-    why: 'Compra quando uma carteira entre as 20% melhores compra. A nota vem de quem a copiou antes.',
+    why: 'Compra quando uma carteira entre as 20% melhores compra. Não se confirmou na análise: segue em teste, com notas de vários dias.',
     trigger: COPY,
     accept: () => true,
     exit: SWING,
     control: 'copia-controle',
-  },
-  {
-    id: 'copia-filtrada',
-    rev: 1,
-    name: 'Copiar, com criador experiente e link limpo',
-    why: 'Junta a cópia com as exclusões que se repetiram na análise.',
-    trigger: COPY,
-    accept: (f) => isSeasoned(f) && f.social != null && !hasWeakLink(f),
-    exit: SWING,
-    control: 'copia',
   },
   {
     id: 'graduou-controle',

@@ -120,6 +120,9 @@ O laboratório usa o RPC público da Solana mesmo que você tenha um RPC com cha
 de 100 transações por segundo, o que esgotaria a cota de um plano gratuito. Para trocar,
 defina `LAB_WS_URL`. Só funciona na Solana.
 
+**Consumo de internet:** perto de 600 KB/s, ou uns **50 GB por dia** ligado direto. Não use em
+conexão com franquia (celular, 4G). Processador e memória são leves (~15% de um núcleo, ~170 MB).
+
 ### `replay` — calibração com número, não com palpite
 
 Toda decisão FINAL do funil (comprado, reprovado pelo risco, reprovado pela IA, barrado
