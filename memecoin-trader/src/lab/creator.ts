@@ -33,13 +33,13 @@ export function parseCreator(raw: unknown, mint: string, createdTs: number): Cre
   if (!parsed.success) return null;
   const { count, coins } = parsed.data;
   const at = (ms: number | null | undefined): number => (ms ?? Infinity) / 1000;
-  const isEarlier = (c: (typeof coins)[number]): boolean =>
-    c.mint !== mint && at(c.created_timestamp) < createdTs - 1;
-  const earlier = coins.filter(isEarlier);
+  const earlier = coins.filter((c) => c.mint !== mint && at(c.created_timestamp) < createdTs - 1);
+  // Sem data não dá para saber: fica na contagem, mas fora do histórico.
+  const undated = coins.filter((c) => c.mint !== mint && c.created_timestamp == null);
   // O topo pode ter sido feito depois do lançamento deste: aí ainda não existia.
   const known = earlier.filter((c) => at(c.ath_market_cap_timestamp) < createdTs);
   return {
-    launches: Math.max(0, count - (coins.length - earlier.length)),
+    launches: Math.max(0, count - (coins.length - earlier.length - undated.length)),
     graduated: known.filter((c) => c.complete).length,
     bestUsd: Math.max(0, ...known.map((c) => c.ath_market_cap ?? 0)),
   };

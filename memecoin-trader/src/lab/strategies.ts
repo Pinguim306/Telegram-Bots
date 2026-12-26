@@ -26,15 +26,19 @@ export interface Strategy {
   control?: string;
 }
 
-/** Saída comum às estratégias de curve: assim só a ENTRADA muda entre elas. */
+/** Dentro de cada família a saída é a mesma: assim só a ENTRADA muda. */
 const SWING: ExitRule = { stopPct: 25, targetPct: 50, maxSec: 600 };
+const AFTER_GRADUATION: ExitRule = { maxSec: 900 };
 const COPY: Trigger = { kind: 'carteira', minTokens: 5, topPct: 20 };
-/** Post que acabou de sair: o token foi criado em cima da notícia. */
-const FRESH_POST_MIN = 60;
+/** 1 minuto depois de ir para o PumpSwap. */
+const GRADUATED: Trigger = { kind: 'graduou', sec: 60 };
 
-const launches = (f: Features): number => f.creator?.launches ?? 0;
+/** Estreante e quem lançou pouco perderam em toda amostra; histórico desconhecido conta como estreante. */
+const isSeasoned = (f: Features): boolean => (f.creator?.launches ?? 0) >= 10;
+/** Post com menos de 1h AGORA: o token nasceu em cima da notícia e murcha com ela. */
 const hasFreshPost = (f: Features): boolean =>
-  f.social?.kind === 'post' && (f.social.postAgeMin ?? 0) < FRESH_POST_MIN;
+  f.social?.kind === 'post' && (f.social.postAgeMin ?? 0) + f.ageMin < 60;
+/** Só um perfil do X, ou o mesmo link que outro token já usou. */
 const hasWeakLink = (f: Features): boolean => f.social?.kind === 'perfil' || f.linkReuse > 0;
 
 export const STRATEGIES: readonly Strategy[] = [
@@ -59,22 +63,12 @@ export const STRATEGIES: readonly Strategy[] = [
     exit: SWING,
   },
   {
-    id: 'criador-em-serie',
+    id: 'minuto-filtrado',
     rev: 1,
-    name: 'Criador com 10+ lançamentos',
-    why: 'Quem lança muito foi menos ruim que estreante na análise de dezembro.',
+    name: '1 minuto, criador experiente e link limpo',
+    why: 'Exclui criador com menos de 10 lançamentos, link só de perfil do X e link repetido.',
     trigger: { kind: 'idade', sec: 60 },
-    accept: (f) => launches(f) >= 10,
-    exit: SWING,
-    control: 'minuto-controle',
-  },
-  {
-    id: 'link-limpo',
-    rev: 1,
-    name: 'Sem link de perfil nem repetido',
-    why: 'Token que só aponta para um perfil do X, ou reaproveita link de outro token, foi pior.',
-    trigger: { kind: 'idade', sec: 60 },
-    accept: (f) => f.social != null && !hasWeakLink(f),
+    accept: (f) => isSeasoned(f) && f.social != null && !hasWeakLink(f),
     exit: SWING,
     control: 'minuto-controle',
   },
@@ -98,29 +92,12 @@ export const STRATEGIES: readonly Strategy[] = [
     control: 'copia-controle',
   },
   {
-    id: 'copia-1min',
+    id: 'copia-filtrada',
     rev: 1,
-    name: 'Copiar e sair em 1 minuto',
-    why: 'Mesma entrada, com saída rápida: a maioria dos tokens cai depois do primeiro minuto.',
+    name: 'Copiar, com criador experiente e link limpo',
+    why: 'Junta a cópia com as exclusões que se repetiram na análise.',
     trigger: COPY,
-    accept: () => true,
-    exit: { maxSec: 60 },
-    control: 'copia-controle',
-  },
-  {
-    id: 'copia-tamanho',
-    rev: 1,
-    name: 'Copiar, com tamanho pela nota',
-    why: 'Mesma entrada, mas aposta de 0,5x a 2x conforme a nota da carteira, do criador e do link.',
-    trigger: COPY,
-    accept: () => true,
-    size: (f) => {
-      let points = 0;
-      if ((f.leader?.score ?? 0) > 10) points++;
-      if (launches(f) >= 10) points++;
-      if (hasWeakLink(f)) points--;
-      return points >= 2 ? 2 : points === 1 ? 1 : 0.5;
-    },
+    accept: (f) => isSeasoned(f) && f.social != null && !hasWeakLink(f),
     exit: SWING,
     control: 'copia',
   },
@@ -128,19 +105,40 @@ export const STRATEGIES: readonly Strategy[] = [
     id: 'graduou-controle',
     rev: 1,
     name: 'Qualquer token recém-graduado',
-    why: 'Compra 1 minuto depois de ir para o PumpSwap e segura 5: a pista antiga, sem filtro.',
-    trigger: { kind: 'graduou', sec: 60 },
+    why: 'Compra 1 minuto depois de ir para o PumpSwap e segura 15, sem filtro.',
+    trigger: GRADUATED,
     accept: () => true,
-    exit: { maxSec: 300 },
+    exit: AFTER_GRADUATION,
   },
   {
-    id: 'graduou-filtrado',
+    id: 'graduou-sem-post-novo',
     rev: 1,
-    name: 'Graduado sem post recente e sem cair',
-    why: 'Exclui os dois sinais que mais desabaram: post do X com menos de 1h e queda no primeiro minuto.',
-    trigger: { kind: 'graduou', sec: 60 },
-    accept: (f) => f.social != null && !hasFreshPost(f) && f.chg60 > 0,
-    exit: { maxSec: 300 },
+    name: 'Graduado sem post recente do X',
+    why: 'Exclui token ligado a post com menos de 1h: o sinal que mais desabou na análise.',
+    trigger: GRADUATED,
+    accept: (f) => f.social != null && !hasFreshPost(f),
+    exit: AFTER_GRADUATION,
     control: 'graduou-controle',
+  },
+  {
+    id: 'graduou-experiente',
+    rev: 1,
+    name: 'Graduado, sem post recente e criador experiente',
+    why: 'O único grupo com média positiva nas duas amostras, ainda com margem que cruza o zero.',
+    trigger: GRADUATED,
+    accept: (f) => f.social != null && !hasFreshPost(f) && isSeasoned(f),
+    exit: AFTER_GRADUATION,
+    control: 'graduou-sem-post-novo',
+  },
+  {
+    id: 'graduou-tamanho',
+    rev: 1,
+    name: 'Graduado, com tamanho pelos sinais',
+    why: 'Mesmas entradas de "sem post recente", com aposta 2x se o criador é experiente e 0,5x se não é.',
+    trigger: GRADUATED,
+    accept: (f) => f.social != null && !hasFreshPost(f),
+    size: (f) => (isSeasoned(f) ? 2 : 0.5),
+    exit: AFTER_GRADUATION,
+    control: 'graduou-sem-post-novo',
   },
 ];

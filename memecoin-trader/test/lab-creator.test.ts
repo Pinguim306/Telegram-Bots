@@ -37,7 +37,7 @@ describe('histórico do criador', () => {
 
   it('registro sem datas não vira histórico', () => {
     const raw = { count: 2, coins: [coin('ESTE', 0), { mint: 'x', complete: true, ath_market_cap: 9e9 }] };
-    expect(parseCreator(raw, 'ESTE', T0)).toMatchObject({ graduated: 0, bestUsd: 0 });
+    expect(parseCreator(raw, 'ESTE', T0)).toEqual({ launches: 1, graduated: 0, bestUsd: 0 });
   });
 
   it('formato novo ou fonte fora do ar vira null, nunca zero', async () => {
