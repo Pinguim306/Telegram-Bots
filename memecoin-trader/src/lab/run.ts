@@ -71,7 +71,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
       watching: lab.watching,
       open: lab.openCount,
       transactions: stream.transactions,
-      gapSec: Math.round(stream.gapSec),
+      lostPct: Number(stream.lostPct.toFixed(2)),
       ...lab.counts,
     }),
   }).catch((err: Error) => {
@@ -80,7 +80,10 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
   });
   if (page) log.info(`Laboratório em http://localhost:${opts.port}`);
 
-  const persist = (): void => store.touchSession(session, Date.now() / 1000, stream.gapSec);
+  const persist = (): void => {
+    const now = Date.now() / 1000;
+    store.touchSession(session, now, ((now - started) * stream.lostPct) / 100);
+  };
   stream.start();
   // O relógio anda mesmo sem trades: é o que fecha posição em token parado.
   const clock = setInterval(() => lab.advance(Date.now() / 1000), 250);
@@ -95,7 +98,8 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
         posicoes: lab.openCount,
         redesLidas: lab.counts.social,
         redesFalhas: lab.counts.socialFailed,
-        semSinalSec: Math.round(stream.gapSec),
+        fitaPerdidaPct: Number(stream.lostPct.toFixed(2)),
+        recebidoMB: Math.round(stream.bytes / 1e6),
       },
       'Laboratório rodando',
     );

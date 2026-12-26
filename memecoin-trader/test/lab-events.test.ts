@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import pino from 'pino';
 import { decodePumpEvent, eventsFromLogs, PUMP_PROGRAM, WSOL, type PumpEvent } from '../src/lab/events.js';
 import { PumpStream, type WsLike } from '../src/lab/stream.js';
@@ -97,8 +97,8 @@ class FakeSocket implements WsLike {
   close(): void {
     this.readyState = 3;
   }
-  deliver(signature: string, logs: string[], err: unknown = null): void {
-    this.emit('message', JSON.stringify({ params: { result: { context: { slot: 9 }, value: { signature, err, logs } } } }));
+  deliver(signature: string, logs: string[], err: unknown = null, slot = 9): void {
+    this.emit('message', JSON.stringify({ params: { result: { context: { slot }, value: { signature, err, logs } } } }));
   }
 }
 
@@ -121,47 +121,141 @@ describe('PumpStream', () => {
     return { stream, sockets, events, warnings };
   };
 
-  it('duas conexões: a mesma transação conta uma vez, e a que falhou não conta', async () => {
-    const { vi } = await import('vitest');
+  const withFakeTime = (run: () => void): void => {
     vi.useFakeTimers();
     try {
-      const { stream, sockets, events } = setup();
-      stream.start();
-      vi.advanceTimersByTime(3_100);
-      expect(sockets).toHaveLength(2);
-      for (const s of sockets) s.emit('open');
-      expect(sockets[0]!.sent[0]).toContain(PUMP_PROGRAM);
-      for (const s of sockets) s.deliver('tx1', [`Program data: ${BUY}`]);
-      sockets[1]!.deliver('tx2', [`Program data: ${SELL}`], { InstructionError: [0, 'x'] });
-      expect(events).toHaveLength(1);
-      expect(events[0]!.slot).toBe(9);
-      stream.stop();
+      run();
     } finally {
       vi.useRealTimers();
     }
+  };
+
+  it('ignora transação repetida e transação que falhou', () => {
+    const { stream, sockets, events } = setup();
+    stream.start();
+    sockets[0]!.emit('open');
+    expect(sockets[0]!.sent[0]).toContain(PUMP_PROGRAM);
+    sockets[0]!.deliver('tx1', [`Program data: ${BUY}`]);
+    sockets[0]!.deliver('tx1', [`Program data: ${BUY}`]);
+    sockets[0]!.deliver('tx2', [`Program data: ${SELL}`], { InstructionError: [0, 'x'] });
+    expect(events).toHaveLength(1);
+    expect(events[0]!.slot).toBe(9);
+    stream.stop();
   });
 
-  it('reconecta quando cai e quando a conexão fica muda', async () => {
-    const { vi } = await import('vitest');
-    vi.useFakeTimers();
-    try {
+  /**
+   * RPC de mentira com o defeito medido no real: a conexão entrega mais devagar do
+   * que a rede anda, e cai quando o atraso passa de `maxLag` slots.
+   */
+  const slowRpc = (perSlot: number, seconds: number, maxLag = 30) => {
+    const { stream, sockets, events } = setup();
+    const reach = new Map<FakeSocket, number>();
+    const longestLag = { value: 0 };
+    let tip = 1000;
+    stream.start();
+    for (let ms = 0; ms < seconds * 1000; ms += 250) {
+      vi.advanceTimersByTime(250);
+      tip++;
+      for (const socket of [...sockets]) {
+        if (socket.readyState === 3) continue;
+        if (socket.readyState === 0) {
+          socket.emit('open');
+          reach.set(socket, tip - 1); // entra na ponta da rede
+        }
+        const from = Math.floor(reach.get(socket)!);
+        const to = Math.min(tip, reach.get(socket)! + perSlot);
+        reach.set(socket, to);
+        for (let slot = from + 1; slot <= Math.floor(to); slot++)
+          for (const n of [0, 1]) socket.deliver(`${slot}-${n}`, [`Program data: ${BUY}`], null, slot);
+        longestLag.value = Math.max(longestLag.value, tip - to);
+        if (tip - to > maxLag) {
+          socket.readyState = 3;
+          socket.emit('close');
+        }
+      }
+    }
+    const lastLag = tip - Math.max(...events.map((e) => e.slot));
+    stream.stop();
+    return { stream, sockets, slots: events.map((e) => e.slot), longestLag: longestLag.value, lastLag };
+  };
+
+  it('conexão que atrasa: troca antes da queda, em ordem, sem perder nem repetir trade', () =>
+    withFakeTime(() => {
+      const { stream, sockets, slots, longestLag } = slowRpc(0.75, 240);
+      const first = slots[0]!;
+      expect(slots).toEqual(slots.map((_, i) => first + Math.floor(i / 2)));
+      expect(slots.length).toBeGreaterThan(1800);
+      expect(stream.lostSlots).toBe(0);
+      expect(longestLag).toBeLessThan(30);
+      expect(sockets.length).toBeGreaterThan(8);
+    }));
+
+  it('conexão que acompanha a rede quase não é trocada', () =>
+    withFakeTime(() => {
+      const { stream, sockets, slots } = slowRpc(1, 600);
+      expect(new Set(slots).size).toBe(slots.length / 2);
+      expect(stream.lostSlots).toBe(0);
+      expect(sockets.length).toBeLessThan(8);
+    }));
+
+  it('queda sem aviso: conta os slots perdidos e segue', () =>
+    withFakeTime(() => {
+      const { stream, sockets, events } = setup();
+      stream.start();
+      sockets[0]!.emit('open');
+      sockets[0]!.deliver('a', [`Program data: ${BUY}`], null, 100);
+      sockets[0]!.readyState = 3;
+      sockets[0]!.emit('close');
+      vi.advanceTimersByTime(300);
+      sockets[1]!.emit('open');
+      sockets[1]!.deliver('b', [`Program data: ${BUY}`], null, 111);
+      expect(events.map((e) => e.slot)).toEqual([100, 111]);
+      expect(stream.lostSlots).toBe(10);
+      expect(stream.lostPct).toBeCloseTo(100 * (10 / 12));
+      stream.stop();
+    }));
+
+  it('a nova não espera para sempre uma velha que parou de avançar', () =>
+    withFakeTime(() => {
+      const { stream, sockets, events } = setup();
+      stream.start();
+      sockets[0]!.emit('open');
+      for (let t = 0; t < 16; t++) {
+        sockets[0]!.deliver(`o${t}`, [`Program data: ${BUY}`], null, 100);
+        vi.advanceTimersByTime(1_000);
+      }
+      expect(sockets).toHaveLength(2);
+      sockets[1]!.emit('open');
+      sockets[1]!.deliver('n', [`Program data: ${BUY}`], null, 120);
+      expect(events.at(-1)!.slot).toBe(100); // guardada, esperando a velha
+      for (let t = 0; t < 11; t++) {
+        sockets[0]!.deliver(`p${t}`, [`Program data: ${BUY}`], null, 100);
+        vi.advanceTimersByTime(1_000);
+      }
+      expect(events.at(-1)!.slot).toBe(120);
+      expect(sockets[0]!.readyState).toBe(3);
+      stream.stop();
+    }));
+
+  it('reconecta quando fica muda, espaça as tentativas e para de vez no stop', () =>
+    withFakeTime(() => {
       const { stream, sockets } = setup();
       stream.start();
-      vi.advanceTimersByTime(3_100);
       sockets[0]!.emit('open');
-      sockets[0]!.emit('close');
-      vi.advanceTimersByTime(1_100);
-      expect(sockets).toHaveLength(3);
-      vi.advanceTimersByTime(20_000); // ninguém falou nada
-      expect(sockets.length).toBeGreaterThanOrEqual(5);
-      const total = sockets.length;
+      vi.advanceTimersByTime(16_500); // aberta, mas não entregou nada
+      expect(sockets).toHaveLength(2);
+      for (let i = 1; i < 6; i++) {
+        sockets.at(-1)!.emit('close');
+        vi.advanceTimersByTime(250 * 2 ** i + 10);
+        expect(sockets).toHaveLength(i + 2);
+      }
+      sockets.at(-1)!.emit('close');
+      vi.advanceTimersByTime(3_000);
+      expect(sockets).toHaveLength(7); // esperando mais
       stream.stop();
-      vi.advanceTimersByTime(60_000);
-      expect(sockets).toHaveLength(total);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+      vi.advanceTimersByTime(120_000);
+      expect(sockets).toHaveLength(7);
+    }));
 
   it('erro ao abrir não vaza a chave do RPC no log', () => {
     const { warnings } = setup();
