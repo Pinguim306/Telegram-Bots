@@ -1,17 +1,22 @@
+import type { JupiterClient } from '../chains/solana/jupiter.js';
+import { ANALYSIS_FALLBACK_RPC, createRpc } from '../chains/solana/rpc.js';
 import { fetchNativePriceUsd } from '../datasources/dexscreener.js';
 import type { Logger } from '../log.js';
 import { readCreator } from './creator.js';
-import { Lab } from './engine.js';
+import { Lab, type ClosedTrade } from './engine.js';
+import { WSOL } from './events.js';
+import { readBigBuys, readBigSells, readCandles, readMigratedMints, readMigrations, readTokens } from './history.js';
+import { OperatedWatch, RULES_SINCE, type OperatedRule } from './operated.js';
 import { startLabPage } from './page.js';
 import { strategyStats, type StrategyStats } from './report.js';
 import { readSocial } from '../datasources/social.js';
-import type { Strategy } from './strategies.js';
+import type { Strategy, StrategyInfo } from './strategies.js';
 import { LabStore } from './store.js';
 import { PumpStream } from './stream.js';
 import { FORGET_SEC, WalletBook } from './wallets.js';
 
 export interface LabRow {
-  strategy: Strategy;
+  strategy: StrategyInfo;
   stats: StrategyStats;
 }
 
@@ -21,7 +26,7 @@ export interface LabReport {
 }
 
 /** Resultado por estratégia, da melhor para a pior. */
-export function buildReport(store: LabStore, strategies: readonly Strategy[]): LabReport {
+export function buildReport(store: LabStore, strategies: readonly StrategyInfo[]): LabReport {
   const rows = strategies.map((strategy) => ({
     strategy,
     stats: strategyStats(store.outcomes(strategy.id, strategy.rev), strategies.length),
@@ -34,14 +39,25 @@ const HEARTBEAT_MS = 60_000;
 export interface LabOptions {
   store: LabStore;
   strategies: readonly Strategy[];
+  /** Regras de muitas horas, para tokens operados por robô. */
+  rules: readonly OperatedRule[];
   wsUrl: string;
+  rpcUrls: string[];
+  /** Só para cotação. */
+  jupiter: Pick<JupiterClient, 'quote'>;
   port: number;
   log: Logger;
 }
 
+const LAMPORTS = 1e9;
+/** Todo token do pump.fun tem 6 casas. */
+const TOKEN_UNITS = 1e6;
+const SLIPPAGE_BPS = 100;
+const ROBOTS_KEY = 'robos';
+
 /** Liga o laboratório e só volta quando `signal` for acionado. Nunca envia ordem. */
 export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<void> {
-  const { store, strategies, log } = opts;
+  const { store, strategies, rules, jupiter, log } = opts;
   let solUsd: number | null = null;
   const refreshPrice = async (): Promise<void> => {
     const price = await fetchNativePriceUsd('solana').catch(() => null);
@@ -49,19 +65,47 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
   };
   await refreshPrice();
 
+  const onClose = (trade: ClosedTrade<object>): void => {
+    store.save(trade);
+    log.info(
+      { estrategia: trade.strategy, token: trade.symbol, saida: trade.reason, pct: Number(trade.pnlPct.toFixed(1)) },
+      'Trade virtual fechado',
+    );
+  };
   const lab = new Lab({
     strategies,
     solUsd: () => solUsd,
     readSocial: (uri, ts) => readSocial(uri, ts),
     readCreator: (creator, mint, ts) => readCreator(creator, mint, ts),
     wallets: new WalletBook(store.wallets()),
-    onClose: (trade) => {
-      store.save(trade);
-      log.info(
-        { estrategia: trade.strategy, token: trade.symbol, saida: trade.reason, pct: Number(trade.pnlPct.toFixed(1)) },
-        'Trade virtual fechado',
-      );
+    onClose,
+    log,
+  });
+  // Listar exige nó com histórico completo; o de reserva só tem o último dia e pareceria "acabou".
+  const listing = createRpc(opts.rpcUrls, { timeoutMs: 20_000 });
+  const reading = createRpc([...opts.rpcUrls, ANALYSIS_FALLBACK_RPC], { timeoutMs: 10_000 });
+  const robots = new OperatedWatch({
+    rules,
+    since: RULES_SINCE,
+    state: store.readState(ROBOTS_KEY),
+    save: (state) => store.writeState(ROBOTS_KEY, state),
+    history: {
+      migrations: (range) => readMigrations(listing, range),
+      mints: (signature) => readMigratedMints(reading, signature),
+      tokens: readTokens,
+      candles: readCandles,
+      bigBuys: readBigBuys,
+      bigSells: readBigSells,
     },
+    quotes: {
+      buy: async (mint, sol) =>
+        Number((await jupiter.quote(WSOL, mint, BigInt(Math.round(sol * LAMPORTS)), SLIPPAGE_BPS)).outAmount) / TOKEN_UNITS,
+      sell: async (mint, tokens) =>
+        Number((await jupiter.quote(mint, WSOL, BigInt(Math.floor(tokens * TOKEN_UNITS)), SLIPPAGE_BPS)).outAmount) / LAMPORTS,
+    },
+    solUsd: () => solUsd,
+    onClose,
+    now: () => Date.now() / 1000,
     log,
   });
   const stream = new PumpStream(opts.wsUrl, (event, ts, slot) => lab.onEvent(event, ts, slot), log);
@@ -69,8 +113,9 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
   const session = store.startSession(started);
 
   const page = await startLabPage(opts.port, {
-    report: () => buildReport(store, strategies),
-    recent: () => store.recent(30),
+    report: () => buildReport(store, [...strategies, ...rules]),
+    recent: () => store.recent(30, strategies.map((s) => s.id)),
+    robots: () => ({ tracked: robots.rows(), closed: store.recent(15, rules.map((r) => r.id)) }),
     status: () => ({
       watching: lab.watching,
       open: lab.openCount,
@@ -91,6 +136,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
     store.saveWallets(lab.wallets.takeChanged(), now - FORGET_SEC);
   };
   stream.start();
+  void robots.run(signal);
   // O relógio anda mesmo sem trades: é o que fecha posição em token parado.
   const clock = setInterval(() => lab.advance(Date.now() / 1000), 250);
   const price = setInterval(() => void refreshPrice(), 60_000);
@@ -108,6 +154,9 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
         criadorFalhas: lab.counts.creatorFailed,
         fitaPerdidaPct: Number(stream.lostPct.toFixed(2)),
         recebidoMB: Math.round(stream.bytes / 1e6),
+        robosSeguidos: robots.rows().length,
+        graduacoesNaFila: robots.pending,
+        robosFalhas: robots.failures,
       },
       'Laboratório rodando',
     );

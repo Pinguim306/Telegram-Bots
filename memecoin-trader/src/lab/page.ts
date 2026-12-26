@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { refusal, sendJson } from '../server.js';
+import type { RobotRow } from './operated.js';
 import type { LabReport } from './run.js';
 import type { LabStore } from './store.js';
 import { MIN_DAYS, MIN_TRADES } from './report.js';
@@ -7,6 +8,8 @@ import { MIN_DAYS, MIN_TRADES } from './report.js';
 export interface LabPageDeps {
   report(): LabReport;
   recent(): ReturnType<LabStore['recent']>;
+  /** Tokens operados por robô: os seguidos agora e os últimos fechados. */
+  robots(): { tracked: RobotRow[]; closed: ReturnType<LabStore['recent']> };
   status(): Record<string, number>;
 }
 
@@ -36,6 +39,7 @@ export function startLabPage(port: number, deps: LabPageDeps): Promise<http.Serv
         stats,
       })),
       recent: deps.recent(),
+      robots: deps.robots(),
     });
   });
   return new Promise((resolve, reject) => {
@@ -92,6 +96,14 @@ const LAB_HTML = `<!doctype html>
     </table></div>
   </section>
   <section>
+    <h2>Tokens operados por robô</h2>
+    <p>São golpes: o dono sobe o preço aos poucos e depois derruba tudo em segundos. O teste mede se daria para sair antes. As posições duram horas e continuam valendo se você desligar o computador: o que vencer nesse tempo é fechado pelo preço do gráfico.</p>
+    <div class="scroll"><table>
+      <thead><tr><th>Token</th><th>Regra</th><th>Graduou</th><th>Situação</th><th class="num">Resultado</th></tr></thead>
+      <tbody id="robots"></tbody>
+    </table></div>
+  </section>
+  <section>
     <h2>Últimos trades virtuais</h2>
     <div class="scroll"><table>
       <thead><tr><th>Saída</th><th>Token</th><th>Estratégia</th><th class="num">Resultado</th><th>Motivo</th></tr></thead>
@@ -104,6 +116,7 @@ const el = (tag, text, cls) => { const e = document.createElement(tag); if (text
 const num = (v, d = 1) => v.toLocaleString('pt-BR', { minimumFractionDigits: d, maximumFractionDigits: d });
 const signed = (v, d = 1) => (v > 0 ? '+' : v < 0 ? '\\u2212' : '') + num(Math.abs(v), d);
 const tone = (v) => (v > 0 ? 'pos' : v < 0 ? 'neg' : 'dim');
+const empty = (text) => { const tr = el('tr'); const td = el('td', text, 'dim'); td.colSpan = 5; tr.append(td); return tr; };
 const NS = 'http://www.w3.org/2000/svg';
 // Faixa de −60% a +60%: a linha do zero fica sempre no mesmo lugar em todas as linhas.
 function interval(ci, mean) {
@@ -142,12 +155,25 @@ async function refresh() {
       el('td', t.n ? signed(t.pnlSol, 3) + ' SOL' : '—', 'num ' + (t.n ? tone(t.pnlSol) : 'dim')), tag);
     return tr;
   }));
+  const when = (ts) => new Date(ts * 1000).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+  const robot = (symbol, rule, graduated, state, pct) => {
+    const tr = el('tr');
+    tr.append(el('td', symbol), el('td', rule), el('td', graduated, 'dim'), el('td', state, 'dim'),
+      el('td', pct === null ? '—' : signed(pct) + '%', 'num ' + (pct === null ? 'dim' : tone(pct))));
+    return tr;
+  };
+  const robots = [
+    ...d.robots.tracked.map((t) => robot(t.symbol, t.name, when(t.graduatedTs),
+      t.entryTs === null ? 'Compra às ' + when(t.nextTs) + ', se ainda servir' : 'Comprado ' + when(t.entryTs) + ', vende até ' + when(t.nextTs), null)),
+    ...d.robots.closed.map((t) => robot(t.symbol, names[t.strategy] || t.strategy, '', 'Vendido ' + when(t.exitTs) + ': ' + t.reason, t.pnlPct)),
+  ];
+  document.getElementById('robots').replaceChildren(...(robots.length ? robots : [empty('Nenhum ainda. A busca começa pelas graduações mais novas e pode levar alguns minutos.')]));
   document.getElementById('recent').replaceChildren(...(d.recent.length ? d.recent.map((t) => {
     const tr = el('tr');
     tr.append(el('td', new Date(t.exitTs * 1000).toLocaleTimeString('pt-BR'), 'dim'), el('td', t.symbol), el('td', names[t.strategy] || t.strategy),
       el('td', signed(t.pnlPct) + '%', 'num ' + tone(t.pnlPct)), el('td', t.reason, 'dim'));
     return tr;
-  }) : [(() => { const tr = el('tr'); const td = el('td', 'Nenhum trade fechado ainda. Os primeiros costumam aparecer em poucos minutos.', 'dim'); td.colSpan = 5; tr.append(td); return tr; })()]));
+  }) : [empty('Nenhum trade fechado ainda. Os primeiros costumam aparecer em poucos minutos.')]));
 }
 refresh(); setInterval(refresh, 5000);
 </script>

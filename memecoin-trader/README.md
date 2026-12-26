@@ -112,13 +112,31 @@ como enviar ordem, mesmo com `TRADER_MODE=live` no `.env`. Pode rodar junto com 
   e lucro sem os 3 melhores trades. Antes disso, um número bonito é só um número bonito.
 
 Os resultados ficam em `data/lab.sqlite`, separado do banco do bot. Ao desligar, as
-posições virtuais abertas são descartadas; o que já fechou continua contando. As
-estratégias ficam em `src/lab/strategies.ts`; ao mudar a regra de uma, aumente o `rev`
-dela para não misturar resultado velho com novo.
+posições virtuais abertas são descartadas (menos as de tokens de robô, abaixo); o que já
+fechou continua contando. As estratégias ficam em `src/lab/strategies.ts`; ao mudar a regra
+de uma, aumente o `rev` dela para não misturar resultado velho com novo.
+
+**Tokens operados por robô.** Duas regras (`src/lab/operated.ts`) seguem golpes que se
+repetem quase iguais: o dono segura quase toda a oferta, sobe o preço aos poucos para atrair
+comprador e derruba tudo em segundos. O teste mede se daria para sair antes.
+
+| Regra | Compra | Vende |
+|---|---|---|
+| `robo-1`: imita projeto real, sobe uns 10% por hora | 3h depois de graduar, se ninguém comprou 1,5 SOL de uma vez | na primeira compra desse tamanho, ou com 10h |
+| `robo-2`: parado por 8h, depois sobe 1% por hora | 8h depois de graduar | com 16h |
+
+- **Só token novo conta:** as regras foram escritas com dados até 26/12/2026, 16:50 UTC. O
+  que graduou antes foi usado para criá-las e não serve de teste.
+- **Pode desligar o computador:** ao voltar, o laboratório lê o que aconteceu e fecha pelo
+  preço do gráfico o que venceu nesse tempo. Ligado, compra e vende pela cotação do Jupiter.
+  O motivo da saída mostra `(gráfico)` quando não foi por cotação. Depois de um dia
+  desligado, leva uns 10 minutos para pôr a leitura em dia.
+- **Sem stop:** a derrubada tira perto de 98% em segundos, antes de qualquer ordem chegar.
 
 O laboratório usa o RPC público da Solana mesmo que você tenha um RPC com chave: são cerca
 de 100 transações por segundo, o que esgotaria a cota de um plano gratuito. Para trocar,
-defina `LAB_WS_URL`. Só funciona na Solana.
+defina `LAB_WS_URL`. Só as regras de robô usam o seu `SOLANA_RPC_URL`, cerca de 2 mil
+consultas por dia. Só funciona na Solana.
 
 **Consumo de internet:** perto de 600 KB/s, ou uns **50 GB por dia** ligado direto. Não use em
 conexão com franquia (celular, 4G). Processador e memória são leves (~15% de um núcleo, ~170 MB).
