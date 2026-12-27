@@ -18,6 +18,8 @@ export const MAX_TX_VERSION = 1;
  * de ~20 chamadas seguidas, este não lista holders. Um cobre o outro.
  */
 export const ANALYSIS_FALLBACK_RPC = 'https://solana-rpc.publicnode.com';
+/** Contas que ele aceita por getMultipleAccounts. Acima disso responde 403. */
+export const ANALYSIS_FALLBACK_BATCH = 10;
 
 export interface RpcOptions {
   timeoutMs?: number;

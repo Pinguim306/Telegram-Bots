@@ -433,6 +433,8 @@ export interface TraderEnv {
    * recebe ~100 transações por segundo e esgotaria a cota de um RPC com chave.
    */
   labWsUrl: string;
+  /** API do GMGN, só leitura: liga os sinais do SkyEye no laboratório. */
+  gmgnApiKey?: string;
 }
 
 function envOrUndefined(name: string): string | undefined {
@@ -480,6 +482,7 @@ export function loadEnv(): TraderEnv {
     anthropicApiKey: envOrUndefined('ANTHROPIC_API_KEY'),
     dataDir: resolve(projectRoot, process.env.DATA_DIR ?? './data'),
     labWsUrl: envOrUndefined('LAB_WS_URL') ?? 'wss://api.mainnet-beta.solana.com',
+    gmgnApiKey: envOrUndefined('GMGN_API_KEY'),
   };
 }
 
