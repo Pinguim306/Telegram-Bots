@@ -23,6 +23,19 @@ export function sellSol(r: Reserves, tokens: number, fee = FEE): number {
   return Math.max(0, gross * (1 - fee) - NETWORK_FEE_SOL);
 }
 
+/**
+ * As reservas como estariam com a nossa compra dentro. A leitura da rede não a
+ * inclui, e sem isto a venda pagaria de novo o impacto que a compra já pagou.
+ * Vale a conta mais pessimista entre os outros terem negociado as mesmas
+ * quantias em SOL (pior quando o preço sobe) ou em tokens (pior quando cai).
+ */
+export function withHeld(r: Reserves, tokens: number, sol: number): Reserves {
+  const k = r.vSol * r.vTok;
+  const byTokens = r.vTok > tokens ? k / (r.vTok - tokens) : Infinity;
+  const vSol = Math.min(byTokens, r.vSol + sol);
+  return { vSol, vTok: k / vSol };
+}
+
 export interface ExitRule {
   /** Todos em % sobre o preço de entrada; ausente = regra desligada. */
   stopPct?: number;
@@ -48,8 +61,16 @@ export class VirtualPosition {
     readonly sizeSol: number,
     entry: Reserves,
     readonly rule: ExitRule,
+    /** Soma a própria compra às reservas lidas depois. Pesa em ordem grande para o pool. */
+    private readonly countOwnBuy = false,
   ) {
     this.tokens = this.left = buyTokens(entry, sizeSol);
+  }
+
+  private sellAt(r: Reserves, amount: number): number {
+    if (!this.countOwnBuy) return sellSol(r, amount);
+    const held = this.sizeSol * (1 - FEE) * (this.left / this.tokens);
+    return sellSol(withHeld(r, this.left, held), amount);
   }
 
   /** O que fazer agora. A venda sai depois, com o preço de quando ela executar. */
@@ -57,7 +78,7 @@ export class VirtualPosition {
     // Preço executável por token contra o mesmo cálculo no instante da compra,
     // sem as taxas: assim um stop de 25% mede queda de PREÇO, não pedágio.
     const paid = (this.sizeSol * (1 - FEE) ** 2) / this.tokens;
-    const level = sellSol(r, this.left) / this.left / paid;
+    const level = this.sellAt(r, this.left) / this.left / paid;
     this.peak = Math.max(this.peak, level);
     const e = this.rule;
     if (e.stopPct !== undefined && level <= 1 - e.stopPct / 100) return { reason: 'stop', pct: 100 };
@@ -78,7 +99,7 @@ export class VirtualPosition {
   /** Executa uma venda. Devolve true quando a posição zerou. */
   sell(r: Reserves, pct: number): boolean {
     const amount = pct >= 100 ? this.left : (this.left * pct) / 100;
-    this.received += sellSol(r, amount);
+    this.received += this.sellAt(r, amount);
     this.left -= amount;
     this.tookTarget = true;
     return this.left <= this.tokens * 1e-9;

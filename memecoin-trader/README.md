@@ -135,7 +135,8 @@ comprador e derruba tudo em segundos. O teste mede se daria para sair antes.
 
 **Sinais do SkyEye (GMGN).** Quatro estratégias (`src/lab/skyeye.ts`) compram, em
 simulação, o primeiro sinal de cada token: os de *smart money* e os gerais (disparo de
-preço), cada um com a saída do bot e com alvo de 10%.
+preço), cada um com a saída do bot e com alvo de 10%. Cada compra é de 0,5 SOL
+(`SKY_SIZE_SOL`), e o preço de venda leva em conta a própria compra.
 
 - **Precisa de chave:** crie uma em <https://gmgn.ai/ai>, com a permissão de trading
   desligada, e ponha em `GMGN_API_KEY` no `.env`. Sem ela, só essas estratégias ficam de fora.
