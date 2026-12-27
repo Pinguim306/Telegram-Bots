@@ -1,9 +1,9 @@
 # memecoin-trader
 
 Bot **pessoal** de trading de memecoins na Solana, operado pelo terminal. Ele olha o que
-está em tendência, analisa o risco de rug de cada candidato, decide entrada por score,
-dimensiona a posição com travas de perda e executa compra e venda via Jupiter — em modo
-**paper por padrão**: simula tudo com preço real de mercado sem gastar um lamport.
+está em tendência, analisa o risco de rug de cada candidato e **abre uma janela com o token
+para você decidir**. Se você comprar por ele, cuida da venda, com travas de perda. O padrão é
+o modo **paper**: simula tudo com preço real de mercado sem gastar um lamport.
 
 Projeto autocontido: tem `package.json`, testes e configuração próprios e não depende de
 nada fora desta pasta.
@@ -30,6 +30,8 @@ e graduações do pump.fun, tempo real)  DexScreener (boosts)
         └─────────────────────┼─────────────────────────┘
                              ▼
                  veto / score 0–100 / aprovado
+                             ▼
+      JANELA: você decide  (alerts.enabled=false: compra sozinho)
                              ▼
               sizing (% do saldo, teto, circuit breaker)
                              ▼
@@ -87,6 +89,32 @@ que o bot pensaria dele.
   da ordem do alvo de lucro, o trade nasce perdido. É o número que estava escondido.
 - **PnL por motivo de saída**, que mostra onde a banca vaza (foi assim que apareceu que
   `sniper_dump` respondia por 89% do prejuízo).
+
+### Você decide: o alerta em janela
+
+O `run` **não compra sozinho**. Quando um token passa nos filtros e na análise de risco, ou
+recebe um sinal do SkyEye e passa no risco, o bot abre uma janela no seu computador com som,
+contrato para copiar, preço ao vivo, mercado, risco, carteiras, post do X, gráfico, opinião
+da IA e links (GMGN, DexScreener, pump.fun, RugCheck, Solscan). Você escolhe:
+
+- **Comprar**: o bot compra a quantia digitada (simulada em `paper`) e cuida da venda pelas
+  regras de saída dele. Saldo, máximo de posições e perda diária continuam valendo;
+- **Comprei por fora**: só anota. O bot não acompanha essa posição;
+- **Ignorar**, ou deixar vencer: nada acontece, e o token não volta a avisar por 6 horas.
+
+O painel lista os alertas com a sua resposta e quanto o preço mudou 15 e 60 minutos depois.
+É assim que se descobre se os alertas, e as suas escolhas, valem alguma coisa. O botão
+**Testar a janela** abre um exemplo, sem esperar um token de verdade.
+
+- **Janela:** no Windows, direto ou pelo WSL, abre no Edge em modo aplicativo; sem Edge, no
+  navegador padrão. Se ela não abrir, o alerta fica no painel, que também pode avisar pelo navegador.
+- **SkyEye:** precisa de `GMGN_API_KEY` no `.env`. Sem ela, os alertas vêm só dos filtros.
+- **O tempo conta:** no histórico do SkyEye, comprar 10 s depois do sinal ficou perto do zero a
+  zero; 90 s depois, perdia de 4% a 5% por trade em média.
+
+Ajustes na seção `alerts` da configuração (editável no painel): `maxPerHour`, `expiresMin`,
+`maxWaiting` (com tantos sem resposta, os próximos ficam só no painel), `openWindow`, `skyeye`
+e `enabled`. Com `enabled: false`, o bot volta a comprar sozinho.
 
 ### `lab` — comparar estratégias antes de arriscar dinheiro
 
@@ -335,6 +363,9 @@ Detalhes de calibração que vieram de dados reais, não de teoria:
 
 ### 5. Segunda opinião da IA (config `ai`) — opcional
 
+No modo em que você decide, a IA só opina: a resposta aparece na janela e não barra o alerta.
+O que segue vale para o modo automático.
+
 Com `ai.enabled=true` **e** `ANTHROPIC_API_KEY` no `.env`, cada candidato que passou nos
 gates, no score e no risco ainda enfrenta um último filtro: o Claude (modelo em
 `ai.model`) recebe o dossiê completo — idade, market cap, volume, compras/vendas,
@@ -481,6 +512,7 @@ convivem separadas pela coluna `mode`.
 | `src/advisor.ts` | Segunda opinião da IA |
 | `src/replay.ts` | Simulação das decisões do funil sobre velas reais |
 | `src/server.ts`, `src/dashboard-html.ts` | Painel web |
+| `src/alerts.ts`, `src/alert-html.ts`, `src/popup.ts` | Alertas para você decidir: registro, página e janela |
 | `src/db.ts` | SQLite (WAL): posições, ordens, cooldown, decisões, estatística diária |
 | `src/cli.ts` | Comandos de terminal |
 

@@ -1,4 +1,15 @@
-import type { Advisor } from './advisor.js';
+import type { Advisor, AdvisorVerdict } from './advisor.js';
+import {
+  addAlertDetails,
+  closeAlert,
+  getAlert,
+  insertAlert,
+  listAlerts,
+  marketLinks,
+  setAlertResult,
+  type Alert,
+  type AlertSource,
+} from './alerts.js';
 import { NoBalanceError } from './brokers.js';
 import { UnknownTxOutcomeError } from './chains/solana/index.js';
 import type { LinkageReport } from './chains/solana/linkage.js';
@@ -22,9 +33,12 @@ import {
   updateTickState,
   upsertTokenLog,
   type Db,
+  type DecisionStage,
   type Position,
 } from './db.js';
-import type { LinkedPost } from './datasources/social.js';
+import type { SkySignal } from './datasources/gmgn.js';
+import { SMART_MONEY } from './datasources/signals.js';
+import type { LinkedPost, TokenStory } from './datasources/social.js';
 import type { Logger } from './log.js';
 import { assessRisk, type RiskReport } from './risk.js';
 import { blockReason, positionSizeSol } from './sizing.js';
@@ -77,6 +91,10 @@ export interface Sources {
   spotPrices?(mints: string[]): Promise<Map<string, number>>;
   /** Post do X citado no metadado do token. Ausente em rede sem essa leitura. */
   linkedPost?(metadataUri: string): Promise<LinkedPost | null>;
+  /** Tudo que o criador publicou sobre o token, para mostrar no alerta. */
+  story?(metadataUri: string): Promise<TokenStory | null>;
+  /** Sinais novos do SkyEye, cada token uma vez. Ausente sem a chave do GMGN. */
+  signals?(): Promise<SkySignal[]>;
 }
 
 /**
@@ -147,8 +165,25 @@ export interface TickSummary {
   eligible: number;
   analyzed: number;
   bought: number;
+  /** Tokens mostrados para você decidir neste tick. */
+  alerted: number;
   gateTally: Record<string, number>;
 }
+
+/** O que a janela do alerta mostra: o registro mais o que muda a cada segundo. */
+export interface AlertView extends Alert {
+  /** null = sem leitura de preço agora. */
+  priceNowUsd: number | null;
+  secondsLeft: number;
+}
+
+/** Token do SkyEye ainda sem par no indexador: espera até isto depois do sinal. */
+const SIGNAL_WAIT_SEC = 60;
+const SIGNAL_POLL_MS = 5_000;
+const FOLLOW_MS = 20_000;
+/** Leitura atrasada além disto não vale como "15 minutos depois". */
+const RESULT_LATE_SEC = 180;
+const PRICE_CACHE_MS = 2_000;
 
 export class TraderEngine {
   private stopped = false;
@@ -164,6 +199,12 @@ export class TraderEngine {
   private lastSolUsd: number | null = null;
   /** Vendas FALHADAS consecutivas por posição — arma o watchdog de posição presa. */
   private readonly sellFailures = new Map<number, number>();
+  /** Chamado a cada alerta que pede a sua atenção (o `run` abre a janela). */
+  onAlert: ((id: number) => void) | null = null;
+  /** Alertas com compra em andamento — clique duplo não compra duas vezes. */
+  private readonly buyingAlerts = new Set<number>();
+  private waitingSignals: SkySignal[] = [];
+  private readonly alertPrices = new Map<string, { at: number; usd: number | null }>();
 
   constructor(
     private cfg: TraderConfig,
@@ -220,7 +261,7 @@ export class TraderEngine {
       { mode: this.broker.mode, tickSec: this.cfg.loop.tickSec },
       'Engine iniciado — Ctrl+C para parar',
     );
-    await Promise.all([this.exitLoop(), this.scanLoop()]);
+    await Promise.all([this.exitLoop(), this.scanLoop(), this.signalLoop(), this.followLoop()]);
     this.log.info('Engine parado');
   }
 
@@ -322,7 +363,7 @@ export class TraderEngine {
           comPar: scan.withPair,
           aptosNosGates: scan.eligible,
           analisados: scan.analyzed,
-          compras: scan.bought,
+          ...(this.cfg.alerts.enabled ? { alertas: scan.alerted } : { compras: scan.bought }),
           ...(Object.keys(gates).length > 0 ? { gates } : {}),
         },
         'Tick concluído',
@@ -842,6 +883,7 @@ export class TraderEngine {
     eligible: number;
     analyzed: number;
     bought: number;
+    alerted: number;
     gateTally: Record<string, number>;
   }> {
     const stats = {
@@ -851,26 +893,19 @@ export class TraderEngine {
       eligible: 0,
       analyzed: 0,
       bought: 0,
+      alerted: 0,
       gateTally: {} as Record<string, number>,
     };
     if (this.paused) {
       stats.blocked = 'pausado pelo painel';
       return stats;
     }
-    const balance = await this.broker.balanceSol();
     const daily = getDailyStats(this.db, nowTs);
     const open = listOpenPositions(this.db, this.broker.mode);
 
-    stats.blocked = blockReason(
-      {
-        balanceSol: balance,
-        openPositions: open.length,
-        dailyRealizedPnlSol: daily.realizedPnlSol,
-        openUnrealizedSol: this.unrealizedSol,
-        riskScore: 0,
-      },
-      this.cfg.sizing,
-    );
+    // Saldo e travas só seguram compra: avisar não gasta nada, e você pode
+    // comprar por fora. No clique em "Comprar" elas são conferidas de novo.
+    if (!this.cfg.alerts.enabled) stats.blocked = await this.buyBlock(nowTs);
     if (stats.blocked) return stats;
 
     const candidates = await this.discover(open, nowTs);
@@ -910,7 +945,7 @@ export class TraderEngine {
 
     for (const { cand, snap, entry } of scored.slice(0, this.cfg.loop.candidatesPerTick)) {
       stats.analyzed++;
-      const bought = await this.tryEnter(
+      const result = await this.tryEnter(
         cand,
         snap,
         entry,
@@ -919,9 +954,24 @@ export class TraderEngine {
         nowTs,
         stats.gateTally,
       );
-      if (bought) stats.bought++;
+      if (result === 'comprado') stats.bought++;
+      if (result === 'alerta') stats.alerted++;
     }
     return stats;
+  }
+
+  /** Por que não dá para abrir posição agora, ou null se dá. */
+  private async buyBlock(nowTs: number): Promise<string | null> {
+    return blockReason(
+      {
+        balanceSol: await this.broker.balanceSol(),
+        openPositions: listOpenPositions(this.db, this.broker.mode).length,
+        dailyRealizedPnlSol: getDailyStats(this.db, nowTs).realizedPnlSol,
+        openUnrealizedSol: this.unrealizedSol,
+        riskScore: 0,
+      },
+      this.cfg.sizing,
+    );
   }
 
   /**
@@ -989,9 +1039,10 @@ export class TraderEngine {
 
     const exclude = new Set(d.excludeMints);
     const openMints = new Set(open.map((p) => p.mint));
+    const alerted = this.recentlyAlerted(nowTs);
     const out: Candidate[] = [];
     for (const cand of merged.values()) {
-      if (exclude.has(cand.mint) || openMints.has(cand.mint)) continue;
+      if (exclude.has(cand.mint) || openMints.has(cand.mint) || alerted.has(cand.mint)) continue;
       if (isOnCooldown(this.db, cand.mint, nowTs)) continue;
       out.push(cand);
       if (out.length >= d.maxCandidatesPerTick) break;
@@ -1065,36 +1116,39 @@ export class TraderEngine {
     return { onchain, holders: distribution, linkage, rugcheck, report };
   }
 
-  private async tryEnter(
-    cand: Candidate,
+  /**
+   * Toda decisão FINAL do funil fica gravada com o snapshot da hora. É o dado
+   * que o log jogava fora: o comando `replay` lê daqui e responde, com OHLCV
+   * real, se as reprovações teriam dado lucro — calibração vira medição.
+   * Também arma o cooldown: o token não volta à análise logo em seguida.
+   */
+  private decisionLog(
+    mint: string,
     snap: PairSnapshot,
-    entry: EntryResult,
-    solUsd: number,
-    dailyPnlSol: number,
+    entryScore: number,
+    analysis: TokenAnalysis,
     nowTs: number,
-    tally?: Record<string, number>,
-  ): Promise<boolean> {
-    const curve = isCurvePair(snap.dexId, this.cfg.entry);
-    const analysis = await this.analyzeToken(cand.mint, curve);
+  ): (stage: DecisionStage, outcome: string, ai?: { decision: string; confidence: number }) => void {
     const { report } = analysis;
-
-    // Toda decisão FINAL do funil fica gravada com o snapshot da hora. É o
-    // dado que o log jogava fora: o comando `replay` lê daqui e responde, com
-    // OHLCV real, se as reprovações teriam dado lucro — calibração vira
-    // medição em vez de palpite.
-    const decide = (
-      stage: 'comprado' | 'risco' | 'ia' | 'capacidade' | 'preco',
-      outcome: string,
-      ai?: { decision: string; confidence: number },
-    ): void => {
+    upsertTokenLog(
+      this.db,
+      mint,
+      snap.symbol,
+      report.score,
+      report.verdict,
+      JSON.stringify(report.flags),
+      nowTs + this.cfg.loop.tokenCooldownMin * 60,
+      nowTs,
+    );
+    return (stage, outcome, ai) =>
       recordDecision(this.db, {
         ts: nowTs,
         mode: this.broker.mode,
-        mint: cand.mint,
+        mint,
         symbol: snap.symbol,
         stage,
         outcome,
-        entryScore: entry.score,
+        entryScore,
         riskScore: report.score,
         aiDecision: ai?.decision ?? null,
         aiConfidence: ai?.confidence ?? null,
@@ -1103,18 +1157,319 @@ export class TraderEngine {
         snapshotJson: JSON.stringify(snap),
         analysisJson: JSON.stringify({ holders: analysis.holders, linkage: analysis.linkage ?? null }),
       });
-    };
+  }
 
-    upsertTokenLog(
-      this.db,
-      cand.mint,
-      snap.symbol,
-      report.score,
-      report.verdict,
-      JSON.stringify(report.flags),
-      nowTs + this.cfg.loop.tokenCooldownMin * 60,
-      nowTs,
+  /** null = IA desligada ou fora do ar. */
+  private async askAdvisor(
+    cand: Pick<Candidate, 'sources'>,
+    snap: PairSnapshot,
+    entry: EntryResult,
+    analysis: TokenAnalysis,
+  ): Promise<AdvisorVerdict | null> {
+    if (!this.advisor) return null;
+    const curve = isCurvePair(snap.dexId, this.cfg.entry);
+    const rc = analysis.rugcheck;
+    // Na curve o RugCheck conta o vault como carteira (top 10 perto de 100% em
+    // token normal) e costuma devolver 0 holders: vale a leitura on-chain, que
+    // já exclui o vault. Sem ela, a IA recebe "desconhecido", não o número errado.
+    const rcTop10 = rc.available && !curve ? rc.top10Pct : null;
+    const rcHolders = rc.available && !(curve && rc.holderCount === 0) ? rc.holderCount : null;
+    const seen = analysis.holders;
+    return this.advisor.judge({
+      snap,
+      sources: cand.sources,
+      entryScore: entry.score,
+      entryReasons: entry.reasons,
+      report: analysis.report,
+      holderCount: (curve ? seen?.holderCount : null) ?? rcHolders ?? seen?.holderCount ?? null,
+      top10Pct: rcTop10 ?? seen?.top10Pct ?? null,
+      lpLockedPct: rc.available ? rc.lpLockedPct : null,
+      linkage: analysis.linkage ?? null,
+      curve,
+    });
+  }
+
+  // ───────────────────────────────────────────────────────────
+  //  Alertas: o bot mostra, você decide
+  // ───────────────────────────────────────────────────────────
+
+  private recentlyAlerted(nowTs: number): Set<string> {
+    const { enabled, repeatAfterMin } = this.cfg.alerts;
+    if (!enabled) return new Set();
+    return new Set(listAlerts(this.db, this.broker.mode, nowTs - repeatAfterMin * 60).map((a) => a.mint));
+  }
+
+  /** Grava o alerta e chama a janela. Devolve o motivo quando não avisa. */
+  private async raiseAlert(
+    cand: Pick<Candidate, 'mint' | 'sources'>,
+    snap: PairSnapshot,
+    entry: EntryResult,
+    analysis: TokenAnalysis,
+    source: AlertSource,
+    signalTs: number | null,
+    nowTs: number,
+  ): Promise<string | null> {
+    const { sizing, alerts } = this.cfg;
+    const { mode } = this.broker;
+    const suggested = positionSizeSol(
+      {
+        balanceSol: await this.broker.balanceSol().catch(() => 0),
+        openPositions: listOpenPositions(this.db, mode).length,
+        dailyRealizedPnlSol: 0,
+        riskScore: analysis.report.score,
+      },
+      sizing,
     );
+    // Daqui até gravar não há espera: as duas fontes não avisam o mesmo token.
+    if (this.recentlyAlerted(nowTs).has(cand.mint)) return 'token já avisado há pouco';
+    const lastHour = listAlerts(this.db, mode, nowTs - 3600);
+    if (lastHour.length >= alerts.maxPerHour) return `limite de ${alerts.maxPerHour} alertas por hora`;
+    const waiting = lastHour.filter((a) => a.status === 'aberto').length;
+
+    const curve = isCurvePair(snap.dexId, this.cfg.entry);
+    const rug = analysis.rugcheck;
+    const uri = analysis.onchain?.metadataUri;
+    const { story } = this.sources;
+    const id = insertAlert(this.db, {
+      ts: nowTs,
+      mode,
+      mint: cand.mint,
+      symbol: snap.symbol,
+      source,
+      priceUsd: snap.priceUsd,
+      details: {
+        chain: this.chain.key,
+        snap,
+        curve,
+        signalTs,
+        entryScore: entry.score,
+        entryReasons: entry.reasons,
+        risk: analysis.report,
+        holders: analysis.holders,
+        linkage: analysis.linkage ?? null,
+        lpLockedPct: rug.available && !curve ? rug.lpLockedPct : null,
+        suggestedSol: Number((suggested ?? (sizing.maxPositionSol || sizing.minPositionSol)).toFixed(3)),
+        links: marketLinks(this.chain.key, cand.mint, snap),
+        ai: this.advisor ? 'lendo' : null,
+        story: uri && story ? 'lendo' : null,
+      },
+    });
+    this.log.info({ alerta: id, mint: cand.mint, symbol: snap.symbol, origem: source }, 'ALERTA — você decide');
+    if (this.advisor) {
+      void this.askAdvisor(cand, snap, entry, analysis)
+        .catch(() => null)
+        .then((ai) => this.completeAlert(id, { ai }));
+    }
+    if (uri && story) {
+      void withTimeoutNull(story(uri), 20_000).then((read) => this.completeAlert(id, { story: read }));
+    }
+    if (waiting < alerts.maxWaiting) this.onAlert?.(id);
+    return null;
+  }
+
+  private completeAlert(id: number, extra: Parameters<typeof addAlertDetails>[2]): void {
+    // Pode chegar com o bot já encerrando e o banco fechado.
+    try {
+      addAlertDetails(this.db, id, extra);
+    } catch (err) {
+      this.log.debug({ alerta: id, err: (err as Error).message }, 'Complemento do alerta não foi gravado');
+    }
+  }
+
+  private async signalLoop(): Promise<void> {
+    while (!this.stopped) {
+      try {
+        for (const work of await this.checkSignals()) {
+          void work.catch((err: Error) => this.log.warn({ err: err.message }, 'Sinal do SkyEye não foi analisado'));
+        }
+      } catch (err) {
+        this.log.warn({ err: (err as Error).message }, 'Leitura dos sinais falhou');
+      }
+      await interruptibleSleep(SIGNAL_POLL_MS, () => this.stopped);
+    }
+  }
+
+  /**
+   * Um token com sinal do SkyEye passa pela análise de risco e vira alerta.
+   * Devolve as análises em andamento: esperar por elas atrasaria o próximo sinal.
+   */
+  async checkSignals(nowTs = Math.floor(Date.now() / 1000)): Promise<Promise<void>[]> {
+    const { alerts, discovery } = this.cfg;
+    if (!alerts.enabled || !alerts.skyeye || this.paused || !this.sources.signals) return [];
+    const skip = this.recentlyAlerted(nowTs);
+    for (const p of listOpenPositions(this.db, this.broker.mode)) skip.add(p.mint);
+    this.waitingSignals.push(...(await this.sources.signals()));
+    this.waitingSignals = this.waitingSignals.filter(
+      (s) =>
+        nowTs - s.ts <= SIGNAL_WAIT_SEC &&
+        !skip.has(s.mint) &&
+        !discovery.excludeMints.includes(s.mint) &&
+        !isOnCooldown(this.db, s.mint, nowTs),
+    );
+    if (this.waitingSignals.length === 0) return [];
+    const solUsd = this.lastSolUsd ?? (await this.solPriceUsd());
+    if (solUsd === null) return [];
+    const snaps = await this.sources.pairs(this.waitingSignals.map((s) => s.mint));
+    const ready = this.waitingSignals.filter((s) => snaps.has(s.mint));
+    this.waitingSignals = this.waitingSignals.filter((s) => !snaps.has(s.mint));
+    return ready.map((s) => this.alertFromSignal(s, snaps.get(s.mint)!, solUsd, nowTs));
+  }
+
+  private async alertFromSignal(signal: SkySignal, found: PairSnapshot, solUsd: number, nowTs: number): Promise<void> {
+    const source: AlertSource = signal.type === SMART_MONEY ? 'smart-money' : 'sinal-geral';
+    const spot = (await this.sources.spotPrices?.([signal.mint]).catch(() => null))?.get(signal.mint);
+    const snap = spot === undefined ? found : repriceSnap(found, spotToUsd(found, spot, solUsd));
+    const analysis = await this.analyzeToken(signal.mint, isCurvePair(snap.dexId, this.cfg.entry));
+    const decide = this.decisionLog(signal.mint, snap, 0, analysis, nowTs);
+    const { report } = analysis;
+    if (report.verdict !== 'approved') {
+      const verdict = report.verdict === 'vetoed' ? 'vetado' : 'reprovado';
+      decide('risco', `SkyEye, ${verdict}: ${report.flags.map((f) => f.label).join('; ')}`);
+      this.log.info(
+        { mint: signal.mint, symbol: snap.symbol, riskScore: report.score, flags: report.flags.map((f) => f.id) },
+        'Sinal do SkyEye reprovado no risco — sem alerta',
+      );
+      return;
+    }
+    const entry: EntryResult = {
+      eligible: true,
+      score: 0,
+      reasons: [source === 'smart-money' ? 'SkyEye: smart money comprou' : 'SkyEye: disparo de preço'],
+    };
+    const cand = { mint: signal.mint, sources: [`skyeye-${source}`] };
+    const refused = await this.raiseAlert(cand, snap, entry, analysis, source, signal.ts, Math.floor(Date.now() / 1000));
+    decide(refused ? 'capacidade' : 'alerta', refused ?? 'SkyEye, mostrado para você decidir');
+  }
+
+  private async followLoop(): Promise<void> {
+    while (!this.stopped) {
+      try {
+        await this.followAlerts();
+      } catch (err) {
+        this.log.debug({ err: (err as Error).message }, 'Acompanhamento dos alertas falhou');
+      }
+      await interruptibleSleep(FOLLOW_MS, () => this.stopped);
+    }
+  }
+
+  /** Encerra os vencidos e anota o preço de 15 e 60 minutos depois de cada alerta. */
+  async followAlerts(nowTs = Math.floor(Date.now() / 1000)): Promise<void> {
+    const alerts = listAlerts(this.db, this.broker.mode, nowTs - 3600 - RESULT_LATE_SEC);
+    for (const a of alerts) {
+      if (a.status === 'aberto' && !this.buyingAlerts.has(a.id) && this.secondsLeft(a, nowTs) <= 0) {
+        closeAlert(this.db, a.id, 'expirado', nowTs);
+      }
+    }
+    const due = alerts.flatMap((alert) =>
+      ([15, 60] as const)
+        .filter((min) => {
+          const late = nowTs - alert.ts - min * 60;
+          return (min === 15 ? alert.pct15m : alert.pct60m) === null && late >= 0 && late <= RESULT_LATE_SEC;
+        })
+        .map((min) => ({ alert, min })),
+    );
+    for (const { alert, min } of due) {
+      const usd = await this.alertPrice(alert);
+      if (usd !== null) setAlertResult(this.db, alert.id, min, (usd / alert.priceUsd - 1) * 100);
+    }
+  }
+
+  private secondsLeft(alert: Alert, nowTs: number): number {
+    return alert.ts + this.cfg.alerts.expiresMin * 60 - nowTs;
+  }
+
+  private async alertPrice(alert: Alert): Promise<number | null> {
+    const known = this.alertPrices.get(alert.mint);
+    if (known && Date.now() - known.at < PRICE_CACHE_MS) return known.usd;
+    const { snap } = alert.details;
+    const solUsd = this.lastSolUsd ?? (await this.solPriceUsd());
+    const spot = (await this.sources.spotPrices?.([alert.mint]).catch(() => null))?.get(alert.mint);
+    const usd =
+      spot !== undefined && solUsd !== null
+        ? spotToUsd(snap, spot, solUsd)
+        : ((await this.sources.pairs([alert.mint]).catch(() => null))?.get(alert.mint)?.priceUsd ?? null);
+    if (this.alertPrices.size > 200) this.alertPrices.clear();
+    this.alertPrices.set(alert.mint, { at: Date.now(), usd });
+    return usd;
+  }
+
+  /** O alerta com o preço de agora. null = não existe. */
+  async alertView(id: number, nowTs = Math.floor(Date.now() / 1000)): Promise<AlertView | null> {
+    const alert = getAlert(this.db, id);
+    if (!alert) return null;
+    const open = alert.status === 'aberto';
+    return {
+      ...alert,
+      priceNowUsd: open ? await this.alertPrice(alert) : null,
+      secondsLeft: open ? Math.max(0, this.secondsLeft(alert, nowTs)) : 0,
+    };
+  }
+
+  get alertsOn(): boolean {
+    return this.cfg.alerts.enabled;
+  }
+
+  get chainKey(): ChainAdapter['key'] {
+    return this.chain.key;
+  }
+
+  /** Os alertas das últimas 24h, para o painel. */
+  recentAlerts(nowTs = Math.floor(Date.now() / 1000)): Alert[] {
+    return listAlerts(this.db, this.broker.mode, nowTs - 86_400);
+  }
+
+  /** Você respondeu sem comprar pelo bot. */
+  dismissAlert(id: number, status: 'ignorado' | 'por_fora', nowTs = Math.floor(Date.now() / 1000)): void {
+    if (this.buyingAlerts.has(id) || !closeAlert(this.db, id, status, nowTs)) {
+      throw new Error('Este alerta já foi encerrado');
+    }
+  }
+
+  /** Você clicou em "Comprar". Daí em diante a posição segue as saídas do bot. */
+  async buyAlert(id: number, solAmount: number, nowTs = Math.floor(Date.now() / 1000)): Promise<void> {
+    const alert = getAlert(this.db, id);
+    if (!alert || alert.mode !== this.broker.mode) throw new Error('Alerta não encontrado');
+    if (alert.status !== 'aberto' || this.secondsLeft(alert, nowTs) <= 0) throw new Error('Este alerta já foi encerrado');
+    if (this.buyingAlerts.has(id)) throw new Error('Esta compra já está em andamento');
+    this.buyingAlerts.add(id);
+    try {
+      const { mint, details } = alert;
+      if (getOpenPositionByMint(this.db, this.broker.mode, mint)) throw new Error('Já existe posição aberta neste token');
+      const blocked = await this.buyBlock(nowTs);
+      if (blocked) throw new Error(`Compra recusada: ${blocked}`);
+      const available = (await this.broker.balanceSol()) - this.cfg.sizing.reserveSol;
+      if (solAmount > available) throw new Error(`Saldo disponível: ${available.toFixed(3)} SOL`);
+      const solUsd = await this.solPriceUsd();
+      if (solUsd === null) throw new Error('Sem preço do SOL — tente de novo em instantes');
+      const priceNow = await this.alertPrice(alert);
+      const snap = priceNow === null ? details.snap : repriceSnap(details.snap, priceNow);
+      const failure = await this.placeBuy(mint, solAmount, snap, solUsd, {
+        entryScore: details.entryScore,
+        riskScore: details.risk.score,
+        reasons: `você decidiu (${details.entryReasons.join(', ')})`,
+        nowTs,
+      });
+      if (failure) throw failure;
+      closeAlert(this.db, id, 'comprado', nowTs, solAmount);
+    } finally {
+      this.buyingAlerts.delete(id);
+    }
+  }
+
+  private async tryEnter(
+    cand: Candidate,
+    snap: PairSnapshot,
+    entry: EntryResult,
+    solUsd: number,
+    dailyPnlSol: number,
+    nowTs: number,
+    tally?: Record<string, number>,
+  ): Promise<'comprado' | 'alerta' | null> {
+    const curve = isCurvePair(snap.dexId, this.cfg.entry);
+    const analysis = await this.analyzeToken(cand.mint, curve);
+    const { report } = analysis;
+
+    const decide = this.decisionLog(cand.mint, snap, entry.score, analysis, nowTs);
 
     if (report.verdict !== 'approved') {
       // Sem esta linha a camada de risco inteira (RugCheck/GoPlus, holders,
@@ -1133,7 +1488,13 @@ export class TraderEngine {
       );
       const verdict = report.verdict === 'vetoed' ? 'vetado' : 'reprovado';
       decide('risco', `${verdict}: ${report.flags.map((f) => f.label).join('; ')}`);
-      return false;
+      return null;
+    }
+
+    if (this.cfg.alerts.enabled) {
+      const refused = await this.raiseAlert(cand, snap, entry, analysis, 'filtros', null, nowTs);
+      decide(refused ? 'capacidade' : 'alerta', refused ?? 'mostrado para você decidir');
+      return refused ? null : 'alerta';
     }
 
     // ÚLTIMO filtro: segunda opinião da IA, com o dossiê completo já coletado.
@@ -1141,25 +1502,7 @@ export class TraderEngine {
     // critérios quantitativos (o bot nunca depende da IA para operar).
     let aiNote = '';
     if (this.advisor) {
-      const rc = analysis.rugcheck;
-      // Na curve o RugCheck conta o vault como carteira (top 10 perto de 100% em
-      // token normal) e costuma devolver 0 holders: vale a leitura on-chain, que
-      // já exclui o vault. Sem ela, a IA recebe "desconhecido", não o número errado.
-      const rcTop10 = rc.available && !curve ? rc.top10Pct : null;
-      const rcHolders = rc.available && !(curve && rc.holderCount === 0) ? rc.holderCount : null;
-      const seen = analysis.holders;
-      const verdict = await this.advisor.judge({
-        snap,
-        sources: cand.sources,
-        entryScore: entry.score,
-        entryReasons: entry.reasons,
-        report,
-        holderCount: (curve ? seen?.holderCount : null) ?? rcHolders ?? seen?.holderCount ?? null,
-        top10Pct: rcTop10 ?? seen?.top10Pct ?? null,
-        lpLockedPct: rc.available ? rc.lpLockedPct : null,
-        linkage: analysis.linkage ?? null,
-        curve,
-      });
+      const verdict = await this.askAdvisor(cand, snap, entry, analysis);
       if (verdict) {
         // O veto tem que ser SIMÉTRICO: minConfidence filtra as aprovações e
         // minSkipConfidence filtra os vetos. O prompt manda a IA, na dúvida,
@@ -1188,7 +1531,7 @@ export class TraderEngine {
         if (!approved) {
           if (tally) tally['ia'] = (tally['ia'] ?? 0) + 1;
           decide('ia', verdict.reason, verdict);
-          return false;
+          return null;
         }
         aiNote = lowConfidenceSkip
           ? ` · IA em dúvida (${verdict.confidence}%): ${verdict.reason}`
@@ -1213,7 +1556,7 @@ export class TraderEngine {
     if (size === null) {
       this.log.debug({ mint: cand.mint }, 'Sem tamanho de posição viável');
       decide('capacidade', 'sem tamanho de posição viável');
-      return false;
+      return null;
     }
 
     const drift = await this.entryDriftPct(snap, solUsd);
@@ -1225,29 +1568,41 @@ export class TraderEngine {
         'Preço andou demais durante a análise — compra cancelada',
       );
       decide('preco', `preço andou ${drift.toFixed(1)}% durante a análise (máx ${maxDrift}%)`);
-      return false;
+      return null;
     }
 
+    const reasons = entry.reasons.join(', ') + aiNote;
+    const failure = await this.placeBuy(cand.mint, size, snap, solUsd, {
+      entryScore: entry.score,
+      riskScore: report.score,
+      reasons,
+      nowTs,
+    });
+    if (failure) return null;
+    decide('comprado', reasons);
+    return 'comprado';
+  }
+
+  /** Envia a compra e grava o que aconteceu. null = comprou; senão, o erro. */
+  private async placeBuy(
+    mint: string,
+    size: number,
+    snap: PairSnapshot,
+    solUsd: number,
+    why: { entryScore: number; riskScore: number; reasons: string; nowTs: number },
+  ): Promise<Error | null> {
+    const { entryScore, riskScore, reasons, nowTs } = why;
     try {
-      const fill = await this.broker.buy(cand.mint, size, snap, solUsd);
-      this.settleBuy(
-        cand.mint,
-        snap,
-        entry.score,
-        report.score,
-        entry.reasons.join(', ') + aiNote,
-        fill,
-        nowTs,
-      );
-      decide('comprado', entry.reasons.join(', ') + aiNote);
-      return true;
+      const fill = await this.broker.buy(mint, size, snap, solUsd);
+      this.settleBuy(mint, snap, entryScore, riskScore, reasons, fill, nowTs);
+      return null;
     } catch (err) {
       recordOrder(this.db, {
         positionId: null,
         ts: nowTs,
         mode: this.broker.mode,
         side: 'buy',
-        mint: cand.mint,
+        mint,
         solAmount: size,
         tokenAmount: 0,
         priceUsd: snap.priceUsd,
@@ -1261,33 +1616,26 @@ export class TraderEngine {
       // chegaram na carteira, adotá-los como posição é obrigatório — sem isso
       // eles ficam órfãos, fora do stop loss e de toda gestão de saída.
       if (err instanceof UnknownTxOutcomeError) {
-        const balance = await this.chain.tokenBalanceUi(cand.mint).catch(() => 0);
+        const balance = await this.chain.tokenBalanceUi(mint).catch(() => 0);
         if (balance > 0) {
           this.log.warn(
-            { mint: cand.mint, txSig: err.signature, tokensQty: balance },
+            { mint, txSig: err.signature, tokensQty: balance },
             'Compra com destino desconhecido ATERRISSOU — adotando os tokens como posição',
           );
-          this.settleBuy(
-            cand.mint,
-            snap,
-            entry.score,
-            report.score,
-            `${entry.reasons.join(', ')}${aiNote} (adotada pós-timeout)`,
-            {
-              tokensQty: balance,
-              solSpent: size,
-              usdSpent: size * solUsd,
-              priceUsd: balance > 0 ? (size * solUsd) / balance : snap.priceUsd,
-              txSig: err.signature,
-            },
-            nowTs,
-          );
-          return true;
+          const fill = {
+            tokensQty: balance,
+            solSpent: size,
+            usdSpent: size * solUsd,
+            priceUsd: (size * solUsd) / balance,
+            txSig: err.signature,
+          };
+          this.settleBuy(mint, snap, entryScore, riskScore, `${reasons} (adotada pós-timeout)`, fill, nowTs);
+          return null;
         }
       }
-      this.log.error({ mint: cand.mint, err: (err as Error).message }, 'Compra falhou');
+      this.log.error({ mint, err: (err as Error).message }, 'Compra falhou');
+      return err as Error;
     }
-    return false;
   }
 
   /** Grava posição + ordem de uma compra que (comprovadamente) aconteceu. */

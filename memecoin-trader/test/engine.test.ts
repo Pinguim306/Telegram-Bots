@@ -26,7 +26,8 @@ import type {
 const MINT = 'MintPump11111111111111111111111111111111111';
 const T0 = 1_755_600_000;
 
-const cfg = loadTraderConfig();
+/** Modo automático: o de alertas tem os próprios testes. */
+const cfg = { ...loadTraderConfig(), alerts: { ...loadTraderConfig().alerts, enabled: false } };
 const log = pino({ level: 'silent' });
 
 function snap(overrides: Partial<PairSnapshot> = {}): PairSnapshot {

@@ -8,8 +8,10 @@ import {
   listOpenPositions,
   type Db,
 } from './db.js';
+import { ALERT_CSP, alertPage } from './alert-html.js';
+import { marketLinks, type Alert } from './alerts.js';
 import { DASHBOARD_HTML } from './dashboard-html.js';
-import type { TraderEngine } from './engine.js';
+import type { AlertView, TraderEngine } from './engine.js';
 import type { Logger } from './log.js';
 import { computeTradeStats, MIN_SAMPLE_FOR_DECISION } from './stats.js';
 import type { Broker } from './types.js';
@@ -59,7 +61,34 @@ export interface DashboardDeps {
   configPath: string;
   /** Aplica o config validado em execução (engine + broker). */
   applyConfig: (cfg: TraderConfig) => void;
+  /** Abre a janela do alerta na tela (0 = a de teste). Ausente = botão de teste desligado. */
+  openPopup?: (id: number) => void;
   log: Logger;
+}
+
+/** O alerta 0 é inventado: serve para testar se a janela abre no seu computador. */
+function sampleAlert(mode: Alert['mode'], chain: Alert['details']['chain']): AlertView {
+  const now = Math.floor(Date.now() / 1000);
+  const mint = 'So11111111111111111111111111111111111111112';
+  const snap = {
+    mint, symbol: 'TESTE', name: 'Token de exemplo', pairAddress: '', dexId: 'pumpfun', quoteSymbol: 'SOL',
+    priceUsd: 0.0000124, priceNative: null, liquidityUsd: null, fdvUsd: 12_400, marketCapUsd: 12_400,
+    vol5mUsd: 6_300, vol1hUsd: 18_900, vol24hUsd: 18_900, buys5m: 74, sells5m: 31, buys1h: 210, sells1h: 118,
+    change5mPct: 18.4, change1hPct: 63, change6hPct: 63, change24hPct: 63, ageMin: 14, url: null,
+  };
+  return {
+    id: 0, ts: now, mode, mint, symbol: snap.symbol, source: 'filtros', priceUsd: snap.priceUsd, status: 'aberto',
+    decidedTs: null, buySol: null, pct15m: null, pct60m: null, priceNowUsd: 0.0000131, secondsLeft: 300,
+    details: {
+      chain, snap, curve: true, signalTs: null, entryScore: 85, entryReasons: ['Momentum 5m', 'Pressão compradora 1h'],
+      risk: { score: 8, verdict: 'approved', flags: [{ id: 'exemplo', severity: 'low', label: 'Top 10 carteiras com 58.0% do circulante' }] },
+      holders: { top1Pct: 9.1, top10Pct: 58, holderCount: null, source: 'onchain' },
+      linkage: { checkedWallets: 10, sameSlotCluster: 1, sharedFunderCluster: 1, freshWallets: 1 },
+      lpLockedPct: null, suggestedSol: 0.25, links: marketLinks(chain, mint, snap),
+      ai: { decision: 'pular', confidence: 60, reason: 'Exemplo de opinião da IA.' },
+      story: { description: 'Exemplo de descrição.', links: [], social: null },
+    },
+  };
 }
 
 const MAX_BODY_BYTES = 1_000_000;
@@ -133,6 +162,54 @@ export function createDashboardServer(deps: DashboardDeps): http.Server {
       return;
     }
 
+    const alert = /^\/(api\/alerts|alerta)\/(\d{1,9})(?:\/(buy|outside|ignore))?$/.exec(url.pathname);
+    if (alert) {
+      const id = Number(alert[2]);
+      const action = alert[3];
+      if (alert[1] === 'alerta' && !action && req.method === 'GET') {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+          'content-security-policy': ALERT_CSP,
+        });
+        res.end(alertPage(id));
+        return;
+      }
+      if (alert[1] === 'api/alerts' && !action && req.method === 'GET') {
+        const view = id === 0 ? sampleAlert(broker.mode, engine.chainKey) : await engine.alertView(id);
+        if (view) sendJson(res, 200, view);
+        else sendJson(res, 404, { error: 'alerta não encontrado' });
+        return;
+      }
+      if (alert[1] === 'api/alerts' && action && req.method === 'POST') {
+        const body = (await readBody(req)) as { sol?: unknown } | null;
+        const sol = body?.sol;
+        if (action === 'buy' && !(typeof sol === 'number' && Number.isFinite(sol) && sol > 0)) {
+          sendJson(res, 400, { error: 'Quantidade de SOL inválida' });
+          return;
+        }
+        try {
+          if (action === 'buy') await engine.buyAlert(id, sol as number);
+          else engine.dismissAlert(id, action === 'ignore' ? 'ignorado' : 'por_fora');
+        } catch (err) {
+          sendJson(res, 409, { error: (err as Error).message });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+    }
+
+    if (route === 'POST /api/alerts/test') {
+      if (!deps.openPopup) {
+        sendJson(res, 409, { error: 'O bot não está rodando pelo comando "run"' });
+        return;
+      }
+      deps.openPopup(0);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (route === 'GET /api/overview') {
       const nowTs = Math.floor(Date.now() / 1000);
       const open = listOpenPositions(db, broker.mode);
@@ -147,6 +224,18 @@ export function createDashboardServer(deps: DashboardDeps): http.Server {
         /** Buraco/lucro ABERTO pela marca executável — o breaker já usa, o operador não via. */
         unrealizedSol: engine.unrealizedSol,
         lastTick: engine.lastTick,
+        alertsOn: engine.alertsOn,
+        alerts: engine.recentAlerts(nowTs).slice(0, 25).map((a) => ({
+          id: a.id,
+          ts: a.ts,
+          symbol: a.symbol,
+          source: a.source,
+          mcapUsd: a.details.snap.marketCapUsd ?? a.details.snap.fdvUsd,
+          status: a.status,
+          buySol: a.buySol,
+          pct15m: a.pct15m,
+          pct60m: a.pct60m,
+        })),
         /** Desempenho dos últimos 500 trades — a resposta para "isto dá lucro?". */
         stats: { ...computeTradeStats(history), minSample: MIN_SAMPLE_FOR_DECISION },
         /** O que chegou à análise nas últimas 24h e por que entrou ou não. */

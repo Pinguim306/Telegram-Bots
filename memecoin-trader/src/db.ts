@@ -140,6 +140,24 @@ function migrate(db: Db): void {
       snapshot_json TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_decisions_ts ON decisions(ts);
+
+    -- Token que o bot mostrou para você decidir, e o que aconteceu depois.
+    CREATE TABLE IF NOT EXISTS alerts (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts           INTEGER NOT NULL,
+      mode         TEXT NOT NULL,
+      mint         TEXT NOT NULL,
+      symbol       TEXT NOT NULL,
+      source       TEXT NOT NULL,
+      price_usd    REAL NOT NULL,
+      status       TEXT NOT NULL DEFAULT 'aberto',
+      decided_ts   INTEGER,
+      buy_sol      REAL,
+      pct_15m      REAL,
+      pct_60m      REAL,
+      details_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_alerts_ts ON alerts(ts);
   `);
 
   ensureColumn(db, 'positions', 'entry_mcap_usd', 'REAL');
@@ -604,7 +622,7 @@ export function getDailyStats(db: Db, ts: number): DailyStats {
 // ─────────────────────────────────────────────────────────────
 
 /** Onde o funil parou para este candidato. */
-export type DecisionStage = 'comprado' | 'risco' | 'ia' | 'capacidade' | 'preco';
+export type DecisionStage = 'comprado' | 'risco' | 'ia' | 'capacidade' | 'preco' | 'alerta';
 
 export interface Decision {
   id: number;

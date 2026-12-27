@@ -348,6 +348,25 @@ const aiSchema = z.object({
   timeoutSec: z.number().int().min(5),
 });
 
+/**
+ * Você decide: em vez de comprar, o bot abre uma janela com tudo sobre o token.
+ * Ligado por padrão. Desligar volta ao modo automático, em que o bot compra.
+ */
+const alertsSchema = z.object({
+  enabled: z.boolean().default(true),
+  /** false = o alerta aparece só no painel, sem abrir janela. */
+  openWindow: z.boolean().default(true),
+  /** Também avisa dos sinais do SkyEye (precisa de GMGN_API_KEY; só Solana). */
+  skyeye: z.boolean().default(true),
+  maxPerHour: z.number().int().min(1).default(12),
+  /** Com tantos alertas sem resposta, os próximos ficam só no painel. */
+  maxWaiting: z.number().int().min(1).default(3),
+  /** Preço de memecoin envelhece rápido: depois disto a janela se fecha. */
+  expiresMin: z.number().min(1).max(60).default(5),
+  /** Tempo sem repetir alerta do mesmo token. */
+  repeatAfterMin: z.number().min(0).default(360),
+});
+
 /** Painel web local (só 127.0.0.1 — nunca exposto para a rede). */
 const dashboardSchema = z.object({
   enabled: z.boolean(),
@@ -374,6 +393,7 @@ export const traderFileSchema = z.object({
     timeoutSec: 30,
   }),
   dashboard: dashboardSchema.default({ enabled: true, port: 3877 }),
+  alerts: alertsSchema.prefault({}),
 });
 
 export type TraderConfig = z.infer<typeof traderFileSchema>;
