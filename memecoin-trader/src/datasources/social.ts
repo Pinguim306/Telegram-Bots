@@ -1,6 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { z } from 'zod';
+import { cleanLabel } from '../format.js';
 
 /**
  * De onde veio a ideia do token: lê o metadado que o criador publicou, acha o
@@ -188,7 +189,14 @@ export async function readSocial(
   timeoutMs = 8_000,
 ): Promise<SocialInfo | null> {
   const meta = await fetchTokenMetadata(uri, timeoutMs);
-  if (!meta) return null;
+  return meta && socialOf(meta, createdTs, timeoutMs);
+}
+
+async function socialOf(
+  meta: Record<string, unknown>,
+  createdTs: number,
+  timeoutMs: number,
+): Promise<SocialInfo | null> {
   const link = classifyLinks(meta);
   const empty: SocialInfo = {
     ...link,
@@ -207,6 +215,57 @@ export async function readSocial(
   if (raw === null) return null;
   if (raw === 'ausente') return empty;
   return { ...empty, ...parseX(link.kind, raw, createdTs) };
+}
+
+export interface TokenLink {
+  label: string;
+  url: string;
+}
+
+/** O que quem criou o token publicou sobre ele. Tudo aqui é texto de um desconhecido. */
+export interface TokenStory {
+  description: string | null;
+  links: TokenLink[];
+  /** null = o X não respondeu. */
+  social: SocialInfo | null;
+}
+
+/** Só http(s): um `javascript:` no metadado viraria código ao clicar no link. */
+function webUrl(value: unknown): string | null {
+  if (!isText(value)) return null;
+  try {
+    const url = new URL(value.trim());
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Links do criador. O do X é remontado a partir do ID, então sempre leva ao X de verdade. */
+export function creatorLinks(meta: Record<string, unknown>): TokenLink[] {
+  const ext = ((typeof meta.extensions === 'object' && meta.extensions) || {}) as Record<string, unknown>;
+  const { kind, id } = classifyLinks(meta);
+  const links: TokenLink[] = [];
+  if (kind === 'post') links.push({ label: 'Post no X', url: `https://x.com/i/status/${id}` });
+  if (kind === 'perfil') links.push({ label: 'Perfil no X', url: `https://x.com/${id}` });
+  if (kind === 'comunidade') links.push({ label: 'Comunidade no X', url: `https://x.com/i/communities/${id}` });
+  const site = webUrl(meta.website) ?? webUrl(ext.website) ?? webUrl(meta.external_url);
+  if (site) links.push({ label: `Site (${new URL(site).hostname})`, url: site });
+  const telegram = webUrl(meta.telegram) ?? webUrl(ext.telegram);
+  if (telegram) links.push({ label: 'Telegram', url: telegram });
+  return links;
+}
+
+/** null = metadado fora do ar ou ilegível. */
+export async function readStory(uri: string, nowTs = Date.now() / 1000): Promise<TokenStory | null> {
+  const meta = await fetchTokenMetadata(uri);
+  if (!meta) return null;
+  const social = await socialOf(meta, nowTs, 8_000);
+  return {
+    description: isText(meta.description) ? cleanLabel(meta.description, 300) : null,
+    links: creatorLinks(meta),
+    social: social && { ...social, text: social.text === null ? null : cleanLabel(social.text, 500) },
+  };
 }
 
 /** Post do X para o qual o token aponta. */

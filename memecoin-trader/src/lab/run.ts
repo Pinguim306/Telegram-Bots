@@ -4,6 +4,7 @@ import { PumpPricer } from '../chains/solana/pumpprice.js';
 import { ANALYSIS_FALLBACK_BATCH, ANALYSIS_FALLBACK_RPC, createRpc } from '../chains/solana/rpc.js';
 import { fetchNativePriceUsd } from '../datasources/dexscreener.js';
 import { readSkySignals } from '../datasources/gmgn.js';
+import { sharedSignals } from '../datasources/signals.js';
 import type { Logger } from '../log.js';
 import { readCreator } from './creator.js';
 import { Lab, type ClosedTrade } from './engine.js';
@@ -48,6 +49,8 @@ export interface LabOptions {
   /** Sinais do SkyEye. Sem a chave do GMGN, ficam desligados. */
   skyRules: readonly SkyRule[];
   gmgnApiKey: string | undefined;
+  /** Onde fica a leitura do GMGN dividida com o bot. */
+  dataDir: string;
   wsUrl: string;
   rpcUrls: string[];
   /** Só para cotação. */
@@ -122,7 +125,9 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
   const sky = gmgnApiKey
     ? new SkyWatch({
         rules: skyRules,
-        signals: () => readSkySignals(gmgnApiKey, [...new Set(skyRules.map((r) => r.type))]),
+        signals: sharedSignals(opts.dataDir, () =>
+          readSkySignals(gmgnApiKey, [...new Set(skyRules.map((r) => r.type))]),
+        ),
         reserves: (mints) => pricer.reserves(mints),
         onClose,
         now: () => Date.now() / 1000,

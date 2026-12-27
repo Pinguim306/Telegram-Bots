@@ -42,7 +42,9 @@ import {
 import { fetchGoPlusSecurity } from './datasources/goplus.js';
 import { PumpPortalFeed } from './datasources/pumpportal.js';
 import { fetchRugcheck } from './datasources/rugcheck.js';
-import { readLinkedPost } from './datasources/social.js';
+import { readSkySignals } from './datasources/gmgn.js';
+import { GENERAL, sharedSignals, SignalFeed, SMART_MONEY } from './datasources/signals.js';
+import { readLinkedPost, readStory } from './datasources/social.js';
 import { cachedSource, TraderEngine, type Sources } from './engine.js';
 import { OPERATED_RULES } from './lab/operated.js';
 import { buildReport, runLab } from './lab/run.js';
@@ -50,6 +52,7 @@ import { MIN_DAYS, MIN_TRADES } from './lab/report.js';
 import { LabStore } from './lab/store.js';
 import { SKY_RULES } from './lab/skyeye.js';
 import { STRATEGIES } from './lab/strategies.js';
+import { openPopup } from './popup.js';
 import { startDashboard } from './server.js';
 import { ageMin, cleanLabel, pct, price, shortAddr, sol, table, usd } from './format.js';
 import { logger } from './log.js';
@@ -110,6 +113,7 @@ function buildSources(
   chain: 'solana' | 'bsc',
   /** Config VIVO (o painel troca) e leitor on-chain do pump.fun (só Solana). */
   live: { getCfg: () => TraderConfig; pricer: PumpPricer | null },
+  signals: SignalFeed | null = null,
 ): Sources {
   // As fontes de DESCOBERTA por HTTP são cacheadas (rate limit do GeckoTerminal);
   // enriquecimento e preço do nativo continuam frescos a cada tick. O PumpPortal
@@ -215,7 +219,10 @@ function buildSources(
       return price;
     },
     ...(pricer ? { spotPrices: (mints: string[]) => pricer.spotPrices(mints) } : {}),
-    ...(chain === 'solana' ? { linkedPost: (uri: string) => readLinkedPost(uri) } : {}),
+    ...(chain === 'solana'
+      ? { linkedPost: (uri: string) => readLinkedPost(uri), story: (uri: string) => readStory(uri) }
+      : {}),
+    ...(signals ? { signals: () => signals.fresh() } : {}),
   };
 }
 
@@ -251,6 +258,14 @@ async function buildCtx(): Promise<Ctx> {
   }
 
   const cfgBox = { current: cfg };
+  const { gmgnApiKey } = env;
+  const signals =
+    gmgnApiKey && env.chain === 'solana'
+      ? new SignalFeed(
+          sharedSignals(env.dataDir, () => readSkySignals(gmgnApiKey, [SMART_MONEY, GENERAL])),
+          logger,
+        )
+      : null;
 
   // Filtro de IA: só liga com a seção ai.enabled E a chave no .env. Sem chave,
   // avisa uma vez e segue — o bot nunca depende da IA para operar.
@@ -279,7 +294,7 @@ async function buildCtx(): Promise<Ctx> {
     db,
     broker,
     chain,
-    buildSources(cfg, pumpportal, env.chain, { getCfg: () => cfgBox.current, pricer }),
+    buildSources(cfg, pumpportal, env.chain, { getCfg: () => cfgBox.current, pricer }, signals),
     logger,
     advisor,
   );
@@ -294,8 +309,16 @@ async function cmdRun(): Promise<void> {
   const ctx = await buildCtx();
   printModeBanner(ctx);
   ctx.pumpportal?.start();
+  if (ctx.cfg.alerts.enabled) {
+    logger.info('Você decide: o bot abre uma janela com o token e só compra se você clicar em "Comprar"');
+    if (!ctx.env.gmgnApiKey && ctx.env.chain === 'solana') {
+      logger.info('Sem GMGN_API_KEY no .env: os alertas vêm só dos filtros do bot, sem o SkyEye');
+    }
+    if (!ctx.cfg.dashboard.enabled) logger.warn('dashboard.enabled=false: sem o painel não há janela de alerta');
+  }
 
   if (ctx.cfg.dashboard.enabled) {
+    const popup = (id: number): void => openPopup(ctx.cfg.dashboard.port, id, logger);
     try {
       await startDashboard(ctx.cfg.dashboard.port, {
         db: ctx.db,
@@ -308,8 +331,12 @@ async function cmdRun(): Promise<void> {
           ctx.engine.updateConfig(cfg);
           ctx.broker.updateConfig?.(cfg.execution, cfg.sizing);
         },
+        openPopup: popup,
         log: logger,
       });
+      ctx.engine.onAlert = (id) => {
+        if (ctx.cfgBox.current.alerts.openWindow) popup(id);
+      };
     } catch (err) {
       // Painel indisponível (porta ocupada?) não pode impedir o bot de operar.
       logger.warn({ err: (err as Error).message }, 'Painel web não subiu — bot segue sem ele');
@@ -571,7 +598,7 @@ async function cmdReplay(args: string[]): Promise<void> {
     return s.length === 0 ? NaN : s[Math.floor((s.length - 1) / 2)]!;
   };
 
-  const ordem = ['comprado', 'risco', 'ia', 'capacidade'];
+  const ordem = ['comprado', 'alerta', 'risco', 'ia', 'capacidade'];
   for (const stage of [...byStage.keys()].sort((a, b2) => ordem.indexOf(a) - ordem.indexOf(b2))) {
     const b = byStage.get(stage)!;
     const pnls = b.sim.map((r) => r.pnlPct);
@@ -583,7 +610,9 @@ async function cmdReplay(args: string[]): Promise<void> {
           ? 'reprovadas pelo RISCO'
           : stage === 'ia'
             ? 'reprovadas pela IA'
-            : 'barradas por capacidade';
+            : stage === 'alerta'
+              ? 'mostradas para você decidir'
+              : 'barradas por capacidade';
     console.log(`${nome}: ${b.n} decisões, ${b.sim.length} simuladas, ${b.semDados} sem dados`);
     if (b.sim.length > 0) {
       const reasons = new Map<string, number>();
@@ -638,6 +667,7 @@ async function cmdLab(args: string[]): Promise<void> {
         rules: OPERATED_RULES,
         skyRules: SKY_RULES,
         gmgnApiKey: env.gmgnApiKey,
+        dataDir: env.dataDir,
         wsUrl: env.labWsUrl,
         rpcUrls: env.rpcUrls,
         jupiter: new JupiterClient(env.jupiterBaseUrl, env.jupiterApiKey),

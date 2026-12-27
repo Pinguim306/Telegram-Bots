@@ -70,6 +70,7 @@ export const DASHBOARD_HTML = `<!doctype html>
     <h1>memecoin-trader</h1>
     <span id="mode" class="badge paper">…</span>
     <span id="pausedBadge" class="badge paused" style="display:none">PAUSADO</span>
+    <span id="decider" class="badge paper"></span>
     <span id="wallet" class="muted"></span>
     <div class="spacer"></div>
     <button id="pauseBtn">…</button>
@@ -83,6 +84,18 @@ export const DASHBOARD_HTML = `<!doctype html>
     <div class="card"><div class="label">Trades hoje</div><div class="value" id="dailyTrades">…</div></div>
     <div class="card"><div class="label">Posições abertas</div><div class="value" id="openCount">…</div></div>
   </div>
+
+  <section id="alertBox">
+    <h2>Tokens para você decidir</h2>
+    <p class="hint">O bot abre uma janela por token e só compra se você clicar em "Comprar".
+      As duas últimas colunas mostram quanto o preço mudou depois do alerta, comprando ou não.</p>
+    <div class="toolbar">
+      <button id="testPopup" type="button">Testar a janela</button>
+      <button id="notify" type="button">Avisar também pelo navegador</button>
+      <span id="alertMsg" class="muted"></span>
+    </div>
+    <div class="tablewrap"><table id="alertTable"></table></div>
+  </section>
 
   <section>
     <h2>Desempenho</h2>
@@ -200,7 +213,7 @@ const GATES = {
   risco: 'reprovado no risco', ia: 'reprovado pela IA', preco: 'preço andou na análise',
 };
 const STAGES = {
-  comprado: 'Comprado', risco: 'Risco', ia: 'IA', capacidade: 'Sem vaga/saldo', preco: 'Preço andou',
+  comprado: 'Comprado', alerta: 'Alerta', risco: 'Risco', ia: 'IA', capacidade: 'Sem vaga/saldo', preco: 'Preço andou',
 };
 function walletSummary(a) {
   if (!a) return '—';
@@ -245,6 +258,45 @@ function renderStats(s) {
     }));
 }
 
+const ALERT_SOURCES = { 'filtros': 'Filtros do bot', 'smart-money': 'SkyEye: smart money', 'sinal-geral': 'SkyEye: disparo' };
+const ALERT_STATUS = { aberto: 'Esperando você', comprado: 'Você comprou', por_fora: 'Comprou por fora', ignorado: 'Ignorou', expirado: 'Venceu sem resposta' };
+let lastAlert = null;
+function renderAlerts(o) {
+  $('alertBox').style.display = o.alertsOn || o.alerts.length ? '' : 'none';
+  $('decider').textContent = o.alertsOn ? 'VOCÊ DECIDE' : 'COMPRA SOZINHO';
+  const newest = o.alerts.length ? o.alerts[0].id : 0;
+  if (lastAlert !== null && 'Notification' in window && Notification.permission === 'granted') {
+    for (const a of o.alerts.filter((x) => x.id > lastAlert && x.status === 'aberto')) {
+      const n = new Notification('Token para decidir: ' + a.symbol, { body: ALERT_SOURCES[a.source] + ' · market cap ' + fmtUsd(a.mcapUsd), requireInteraction: true });
+      n.onclick = () => { window.open('/alerta/' + a.id, '_blank'); n.close(); };
+    }
+  }
+  lastAlert = newest;
+  $('notify').style.display = 'Notification' in window && Notification.permission === 'default' ? '' : 'none';
+  const result = (r, v) => cell(r, v == null ? '—' : fmtPct(v), v == null ? 'dim' : v >= 0 ? 'pos' : 'neg');
+  renderTable($('alertTable'), ['Hora', 'Token', 'Origem', 'Market cap', 'Sua decisão', 'Após 15 min', 'Após 60 min', ''],
+    o.alerts.map((a) => (r) => {
+      cell(r, new Date(a.ts * 1000).toLocaleTimeString('pt-BR'), 'dim');
+      cell(r, a.symbol);
+      cell(r, ALERT_SOURCES[a.source] || a.source, 'dim');
+      cell(r, fmtUsd(a.mcapUsd));
+      cell(r, ALERT_STATUS[a.status] + (a.buySol ? ' ' + a.buySol + ' SOL' : ''), a.status === 'aberto' ? 'pos' : '');
+      result(r, a.pct15m);
+      result(r, a.pct60m);
+      const td = document.createElement('td'), b = document.createElement('button');
+      b.textContent = a.status === 'aberto' ? 'Decidir' : 'Ver';
+      b.onclick = () => window.open('/alerta/' + a.id, '_blank');
+      td.appendChild(b); r.appendChild(td);
+    }));
+}
+$('notify').onclick = async () => { await Notification.requestPermission(); refresh(); };
+$('testPopup').onclick = async () => {
+  try {
+    await api('/api/alerts/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    $('alertMsg').textContent = 'A janela de teste deve abrir em alguns segundos.';
+  } catch (e) { $('alertMsg').textContent = e.message; }
+};
+
 let paused = false;
 async function refresh() {
   let o;
@@ -254,7 +306,8 @@ async function refresh() {
   mode.textContent = o.mode.toUpperCase();
   mode.className = 'badge ' + o.mode;
   $('pausedBadge').style.display = paused ? '' : 'none';
-  $('pauseBtn').textContent = paused ? '▶ Retomar compras' : '⏸ Pausar compras';
+  const what = o.alertsOn ? 'alertas' : 'compras';
+  $('pauseBtn').textContent = paused ? '▶ Retomar ' + what : '⏸ Pausar ' + what;
   $('wallet').textContent = o.wallet ? shortMint(o.wallet) : '';
   $('balance').textContent = fmtSol(o.balanceSol) + ' SOL';
   $('solusd').textContent = o.lastTick ? fmtUsd(o.lastTick.solUsd) : '?';
@@ -279,12 +332,14 @@ async function refresh() {
       f.append(strong(t.blocked));
     } else {
       f.append(time + ' — candidatos ', strong(t.candidates), ' → com par ', strong(t.withPair),
-        ' → aptos ', strong(t.eligible), ' → analisados ', strong(t.analyzed), ' → compras ', strong(t.bought));
+        ' → aptos ', strong(t.eligible), ' → analisados ', strong(t.analyzed),
+        o.alertsOn ? ' → alertas ' : ' → compras ', strong(o.alertsOn ? t.alerted : t.bought));
       const gates = Object.entries(t.gateTally || {}).sort((a, b) => b[1] - a[1]).slice(0, 5);
       if (gates.length) f.append(' · reprovados por: ' + gates.map(([k, v]) => (GATES[k] || k) + ' (' + v + ')').join(', '));
     }
   }
 
+  renderAlerts(o);
   renderStats(o.stats);
   renderTable($('decisionTable'), ['Hora', 'Token', 'Mint', 'Sinal', 'Maiores carteiras', 'Decisão', 'Motivo'],
     (o.decisions || []).map((d) => (r) => {
