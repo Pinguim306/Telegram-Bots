@@ -2,7 +2,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { gmgnWaitSec, type SkySignal } from '../datasources/gmgn.js';
 import { HttpError } from '../http.js';
 import type { Logger } from '../log.js';
-import { BASE_SIZE_SOL, BUY_DELAY_SEC, CHECK_SEC, SELL_DELAY_SEC, type ClosedTrade } from './engine.js';
+import { BUY_DELAY_SEC, CHECK_SEC, SELL_DELAY_SEC, type ClosedTrade } from './engine.js';
 import type { StrategyInfo } from './strategies.js';
 import { VirtualPosition, type ExitReason, type ExitRule, type Reserves } from './virtual.js';
 
@@ -17,6 +17,9 @@ export interface SkyRule extends StrategyInfo {
   exit: ExitRule;
 }
 
+/** Por compra. Ao mudar, suba o `rev` das regras: o tamanho muda o retorno, e os trades não se somam. */
+export const SKY_SIZE_SOL = 0.5;
+
 /** A saída que o bot usa hoje. */
 const BOT_EXIT: ExitRule = {
   stopPct: 12, targetPct: 25, targetSellPct: 60, trailActivatePct: 8, trailPct: 8, maxSec: 2700,
@@ -30,7 +33,7 @@ const GENERAL = 1;
 export const SKY_RULES: readonly SkyRule[] = [
   {
     id: 'sky-smart',
-    rev: 1,
+    rev: 2,
     name: 'SkyEye: smart money, saída do bot',
     why: 'Compra quando o GMGN avisa que carteiras "smart money" compraram. No histórico ficou entre +1% e −4% por trade, conforme o atraso.',
     type: SMART_MONEY,
@@ -38,7 +41,7 @@ export const SKY_RULES: readonly SkyRule[] = [
   },
   {
     id: 'sky-smart-10',
-    rev: 1,
+    rev: 2,
     name: 'SkyEye: smart money, vende com 10%',
     why: 'Mesma compra, com alvo de 10% e stop de 30%, já descontadas as taxas.',
     type: SMART_MONEY,
@@ -46,7 +49,7 @@ export const SKY_RULES: readonly SkyRule[] = [
   },
   {
     id: 'sky-geral',
-    rev: 1,
+    rev: 2,
     name: 'SkyEye: sinal geral, saída do bot',
     why: 'Compra no aviso de disparo de preço do GMGN. No histórico ficou entre 0% e −2% por trade.',
     type: GENERAL,
@@ -54,7 +57,7 @@ export const SKY_RULES: readonly SkyRule[] = [
   },
   {
     id: 'sky-geral-10',
-    rev: 1,
+    rev: 2,
     name: 'SkyEye: sinal geral, vende com 10%',
     why: 'Mesma compra, com alvo de 10% e stop de 30%, já descontadas as taxas.',
     type: GENERAL,
@@ -182,7 +185,7 @@ export class SkyWatch {
         this.counts.noPrice++;
         continue;
       }
-      const position = new VirtualPosition(now, BASE_SIZE_SOL, r, w.rule.exit);
+      const position = new VirtualPosition(now, SKY_SIZE_SOL, r, w.rule.exit, true);
       this.open.push({ rule: w.rule, signal: w.signal, position, seenAt: now, order: null });
     }
     for (const o of checking) {

@@ -4,9 +4,9 @@ import { gmgnWaitSec, parseSignals, type SkySignal } from '../src/datasources/gm
 import { HttpError } from '../src/http.js';
 import type { ClosedTrade } from '../src/lab/engine.js';
 import { OPERATED_RULES } from '../src/lab/operated.js';
-import { SKY_RULES, SkyWatch, type SkyFeatures, type SkyRule } from '../src/lab/skyeye.js';
+import { SKY_RULES, SKY_SIZE_SOL, SkyWatch, type SkyFeatures, type SkyRule } from '../src/lab/skyeye.js';
 import { STRATEGIES } from '../src/lab/strategies.js';
-import type { Reserves } from '../src/lab/virtual.js';
+import { VirtualPosition, withHeld, type Reserves } from '../src/lab/virtual.js';
 
 const T0 = 1_798_000_000;
 const MINT = '3JHcpoouqYkMBir2hokhBzZ5AYkqPH2FAvp3vc2qpump';
@@ -163,6 +163,36 @@ describe('SkyWatch', () => {
     w.now = T0 + 62;
     await w.watch.poll();
     expect(w.polls).toBe(2);
+  });
+});
+
+describe('peso da própria compra', () => {
+  const exit = { maxSec: 60 };
+  const pct = (x: number, own: boolean): number => {
+    const p = new VirtualPosition(T0, SKY_SIZE_SOL, at(1), exit, own);
+    p.sell(at(x), 100);
+    return p.pnlPct;
+  };
+
+  it('preço parado custa só as taxas', () => {
+    expect(pct(1, true)).toBeCloseTo(-2.55, 1);
+    expect(pct(1, false)).toBeLessThan(-4.5);
+  });
+
+  it('não devolve a nossa compra quando o token desaba', () => {
+    expect(pct(0.0001, true)).toBeLessThan(-99.9);
+  });
+
+  it('o stop mede a queda do preço, não o impacto da ordem', () => {
+    const p = new VirtualPosition(T0, SKY_SIZE_SOL, at(1), { stopPct: 12, maxSec: 60 }, true);
+    expect(p.check(T0 + 1, at(0.9))).toBeNull();
+    expect(p.check(T0 + 2, at(0.86))?.reason).toBe('stop');
+  });
+
+  it('pool com menos tokens que a posição não quebra a conta', () => {
+    const r = withHeld({ vSol: 10, vTok: 5 }, 8, 0.5);
+    expect(r.vSol).toBe(10.5);
+    expect(r.vSol * r.vTok).toBeCloseTo(50);
   });
 });
 
