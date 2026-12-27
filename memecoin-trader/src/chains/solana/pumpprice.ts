@@ -112,12 +112,16 @@ type Market = { curve: CurveState } | { base: bigint; quote: bigint };
 export class PumpPricer implements SwapPricer {
   private readonly pools = new Map<string, { address: PublicKey; pool: PumpswapPool }>();
 
-  constructor(private readonly conn: Connection) {}
+  /** `batch`: contas por chamada. Nó gratuito pode aceitar menos que o padrão da rede. */
+  constructor(
+    private readonly conn: Connection,
+    private readonly batch = BATCH,
+  ) {}
 
   private async accounts(keys: PublicKey[]): Promise<(AccountInfo<Buffer> | null)[]> {
     const out: (AccountInfo<Buffer> | null)[] = [];
-    for (let i = 0; i < keys.length; i += BATCH) {
-      out.push(...(await this.conn.getMultipleAccountsInfo(keys.slice(i, i + BATCH), 'processed')));
+    for (let i = 0; i < keys.length; i += this.batch) {
+      out.push(...(await this.conn.getMultipleAccountsInfo(keys.slice(i, i + this.batch), 'processed')));
     }
     return out;
   }
@@ -181,6 +185,20 @@ export class PumpPricer implements SwapPricer {
     return out;
   }
 
+  /** Reservas em SOL e em tokens. Fora do mapa = sem preço por aqui. */
+  async reserves(mints: string[]): Promise<Map<string, { vSol: number; vTok: number }>> {
+    const out = new Map<string, { vSol: number; vTok: number }>();
+    if (mints.length === 0) return out;
+    for (const [mint, market] of await this.markets(mints)) {
+      const [sol, tokens] =
+        'curve' in market
+          ? [market.curve.virtualSolReserves, market.curve.virtualTokenReserves]
+          : [market.quote, market.base];
+      if (sol > 0n && tokens > 0n) out.set(mint, { vSol: Number(sol) / LAMPORTS, vTok: Number(tokens) / TOKEN_UNIT });
+    }
+    return out;
+  }
+
   async quoteSells(positions: { mint: string; tokensQty: number }[]): Promise<Map<string, number>> {
     const out = new Map<string, number>();
     if (positions.length === 0) return out;
@@ -199,18 +217,7 @@ export class PumpPricer implements SwapPricer {
   }
 
   async spotPrices(mints: string[]): Promise<Map<string, number>> {
-    const out = new Map<string, number>();
-    if (mints.length === 0) return out;
-    for (const [mint, market] of await this.markets(mints)) {
-      const [sol, tokens] =
-        'curve' in market
-          ? [market.curve.virtualSolReserves, market.curve.virtualTokenReserves]
-          : [market.quote, market.base];
-      if (sol > 0n && tokens > 0n) {
-        out.set(mint, Number(sol) / LAMPORTS / (Number(tokens) / TOKEN_UNIT));
-      }
-    }
-    return out;
+    return new Map([...(await this.reserves(mints))].map(([mint, { vSol, vTok }]) => [mint, vSol / vTok]));
   }
 
   async quoteBuy(mint: string, solAmount: number): Promise<number | null> {

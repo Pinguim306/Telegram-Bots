@@ -48,6 +48,7 @@ import { OPERATED_RULES } from './lab/operated.js';
 import { buildReport, runLab } from './lab/run.js';
 import { MIN_DAYS, MIN_TRADES } from './lab/report.js';
 import { LabStore } from './lab/store.js';
+import { SKY_RULES } from './lab/skyeye.js';
 import { STRATEGIES } from './lab/strategies.js';
 import { startDashboard } from './server.js';
 import { ageMin, cleanLabel, pct, price, shortAddr, sol, table, usd } from './format.js';
@@ -635,6 +636,8 @@ async function cmdLab(args: string[]): Promise<void> {
         store,
         strategies: STRATEGIES,
         rules: OPERATED_RULES,
+        skyRules: SKY_RULES,
+        gmgnApiKey: env.gmgnApiKey,
         wsUrl: env.labWsUrl,
         rpcUrls: env.rpcUrls,
         jupiter: new JupiterClient(env.jupiterBaseUrl, env.jupiterApiKey),
@@ -651,7 +654,7 @@ async function cmdLab(args: string[]): Promise<void> {
 }
 
 function printLabReport(store: LabStore): void {
-  const { hours, rows } = buildReport(store, [...STRATEGIES, ...OPERATED_RULES]);
+  const { hours, rows } = buildReport(store, [...STRATEGIES, ...SKY_RULES, ...OPERATED_RULES]);
   console.log(`\nLaboratório: ${hours.toFixed(1)}h de mercado observadas\n`);
   console.log(
     table(

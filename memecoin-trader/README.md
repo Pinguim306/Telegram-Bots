@@ -133,6 +133,17 @@ comprador e derruba tudo em segundos. O teste mede se daria para sair antes.
   desligado, leva uns 10 minutos para pôr a leitura em dia.
 - **Sem stop:** a derrubada tira perto de 98% em segundos, antes de qualquer ordem chegar.
 
+**Sinais do SkyEye (GMGN).** Quatro estratégias (`src/lab/skyeye.ts`) compram, em
+simulação, o primeiro sinal de cada token: os de *smart money* e os gerais (disparo de
+preço), cada um com a saída do bot e com alvo de 10%.
+
+- **Precisa de chave:** crie uma em <https://gmgn.ai/ai>, com a permissão de trading
+  desligada, e ponha em `GMGN_API_KEY` no `.env`. Sem ela, só essas estratégias ficam de fora.
+- **O preço vem da rede**, lido a cada 3s de um nó público: o token pode ser mais velho que
+  o laboratório. Só vale para pump.fun e PumpSwap, que são quase todos os sinais.
+- **O atraso decide:** no histórico, comprar 20s depois do sinal rendeu menos que comprar
+  10s depois. Cada trade guarda quanto tempo passou entre o sinal e a compra.
+
 O laboratório usa o RPC público da Solana mesmo que você tenha um RPC com chave: são cerca
 de 100 transações por segundo, o que esgotaria a cota de um plano gratuito. Para trocar,
 defina `LAB_WS_URL`. Só as regras de robô usam o seu `SOLANA_RPC_URL`, cerca de 500

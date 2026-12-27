@@ -1,6 +1,9 @@
+import { Connection } from '@solana/web3.js';
 import type { JupiterClient } from '../chains/solana/jupiter.js';
-import { ANALYSIS_FALLBACK_RPC, createRpc } from '../chains/solana/rpc.js';
+import { PumpPricer } from '../chains/solana/pumpprice.js';
+import { ANALYSIS_FALLBACK_BATCH, ANALYSIS_FALLBACK_RPC, createRpc } from '../chains/solana/rpc.js';
 import { fetchNativePriceUsd } from '../datasources/dexscreener.js';
+import { readSkySignals } from '../datasources/gmgn.js';
 import type { Logger } from '../log.js';
 import { readCreator } from './creator.js';
 import { Lab, type ClosedTrade } from './engine.js';
@@ -10,6 +13,7 @@ import { OperatedWatch, RULES_SINCE, type OperatedRule } from './operated.js';
 import { startLabPage } from './page.js';
 import { strategyStats, type StrategyStats } from './report.js';
 import { readSocial } from '../datasources/social.js';
+import { SkyWatch, type SkyRule } from './skyeye.js';
 import type { Strategy, StrategyInfo } from './strategies.js';
 import { LabStore } from './store.js';
 import { PumpStream } from './stream.js';
@@ -41,6 +45,9 @@ export interface LabOptions {
   strategies: readonly Strategy[];
   /** Regras de muitas horas, para tokens operados por robô. */
   rules: readonly OperatedRule[];
+  /** Sinais do SkyEye. Sem a chave do GMGN, ficam desligados. */
+  skyRules: readonly SkyRule[];
+  gmgnApiKey: string | undefined;
   wsUrl: string;
   rpcUrls: string[];
   /** Só para cotação. */
@@ -57,7 +64,7 @@ const ROBOTS_KEY = 'robos';
 
 /** Liga o laboratório e só volta quando `signal` for acionado. Nunca envia ordem. */
 export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<void> {
-  const { store, strategies, rules, jupiter, log } = opts;
+  const { store, strategies, rules, skyRules, gmgnApiKey, jupiter, log } = opts;
   let solUsd: number | null = null;
   const refreshPrice = async (): Promise<void> => {
     const price = await fetchNativePriceUsd('solana').catch(() => null);
@@ -110,17 +117,31 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
     now: () => Date.now() / 1000,
     log,
   });
+  // O preço vem do nó público: a cada 3s, esgotaria a cota de um plano gratuito.
+  const pricer = new PumpPricer(new Connection(ANALYSIS_FALLBACK_RPC, 'processed'), ANALYSIS_FALLBACK_BATCH);
+  const sky = gmgnApiKey
+    ? new SkyWatch({
+        rules: skyRules,
+        signals: () => readSkySignals(gmgnApiKey, [...new Set(skyRules.map((r) => r.type))]),
+        reserves: (mints) => pricer.reserves(mints),
+        onClose,
+        now: () => Date.now() / 1000,
+        log,
+      })
+    : null;
+  if (!sky) log.info('SkyEye desligado: para testar os sinais do GMGN, preencha GMGN_API_KEY no .env');
   const stream = new PumpStream(opts.wsUrl, (event, ts, slot) => lab.onEvent(event, ts, slot), log);
   const started = Date.now() / 1000;
   const session = store.startSession(started);
 
   const page = await startLabPage(opts.port, {
-    report: () => buildReport(store, [...strategies, ...rules]),
-    recent: () => store.recent(30, strategies.map((s) => s.id)),
+    report: () => buildReport(store, [...strategies, ...skyRules, ...rules]),
+    recent: () => store.recent(30, [...strategies, ...skyRules].map((s) => s.id)),
     robots: () => ({ tracked: robots.rows(), closed: store.recent(15, rules.map((r) => r.id)) }),
     status: () => ({
       watching: lab.watching,
-      open: lab.openCount,
+      open: lab.openCount + (sky?.openCount ?? 0),
+      skyeye: sky ? 1 : 0,
       wallets: lab.wallets.size,
       transactions: stream.transactions,
       lostPct: Number(stream.lostPct.toFixed(2)),
@@ -139,6 +160,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
   };
   stream.start();
   void robots.run(signal);
+  void sky?.run(signal);
   // O relógio anda mesmo sem trades: é o que fecha posição em token parado.
   const clock = setInterval(() => lab.advance(Date.now() / 1000), 250);
   const price = setInterval(() => void refreshPrice(), 60_000);
@@ -159,6 +181,7 @@ export async function runLab(opts: LabOptions, signal: AbortSignal): Promise<voi
         robosSeguidos: robots.rows().length,
         graduacoesNaFila: robots.pending,
         robosFalhas: robots.failures,
+        ...(sky && { skyeyePosicoes: sky.openCount, skyeyeSinais: sky.counts.signals, skyeyeFalhas: sky.counts.failures }),
       },
       'Laboratório rodando',
     );

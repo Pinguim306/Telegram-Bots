@@ -141,7 +141,8 @@ async function refresh() {
   catch { document.getElementById('status').textContent = 'O laboratório está desligado. Os números abaixo são os últimos recebidos.'; return; }
   const s = d.status;
   document.getElementById('status').textContent =
-    num(d.hours) + ' h de mercado gravadas. Agora: ' + s.watching + ' tokens acompanhados e ' + s.open + ' posições virtuais abertas. Nenhuma ordem real é enviada.';
+    num(d.hours) + ' h de mercado gravadas. Agora: ' + s.watching + ' tokens acompanhados e ' + s.open + ' posições virtuais abertas. Nenhuma ordem real é enviada.' +
+    (s.skyeye ? '' : ' SkyEye desligado: falta GMGN_API_KEY no .env.');
   document.getElementById('rule').textContent =
     'Uma estratégia só é aprovada com pelo menos ' + d.minTrades + ' trades em ' + d.minDays + ' dias diferentes, margem toda acima de zero, lucro nas duas metades do período e lucro mesmo sem os 3 melhores trades.';
   const names = Object.fromEntries(d.strategies.map((x) => [x.id, x.name]));
