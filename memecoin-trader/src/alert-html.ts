@@ -50,13 +50,12 @@ const PAGE = `<!doctype html>
 <main>
   <div class="row">
     <h1 id="symbol">…</h1><span id="name" class="dim"></span>
-    <span class="spacer"></span><span id="mode" class="badge" hidden></span>
+    <span class="spacer"></span><span id="timer" class="dim"></span><span id="mode" class="badge" hidden></span>
   </div>
   <p id="why" class="dim"></p>
   <div class="row">
     <span id="change" class="big">…</span>
     <span class="dim">desde o alerta · <span id="price"></span></span>
-    <span class="spacer"></span><span id="timer" class="dim"></span>
   </div>
   <p id="late" class="warn" hidden></p>
 
@@ -198,7 +197,7 @@ function drawLate(a) {
         if (s.text) line(box, '“' + s.text + '”');
       }
     }
-    if (d.story.description) line(box, 'Descrição: ' + d.story.description);
+    if (d.story.description && d.story.description !== d.snap.name) line(box, 'Descrição: ' + d.story.description);
     if (d.story.links.length) {
       const row = document.createElement('div');
       row.className = 'row';
@@ -243,14 +242,15 @@ function draw() {
   if (!open) $('msg').textContent = ENDED[a.status];
 }
 
-let fetchedAt = 0;
+let fetchedAt = 0, wasOpen = false;
 async function refresh() {
   try {
     view = await api('/api/alerts/' + ID);
     fetchedAt = Date.now();
     draw();
-    // Vencido sozinho: a janela sai da frente. O alerta continua no painel.
-    if (view.status === 'expirado') setTimeout(() => window.close(), 5000);
+    // Venceu com a janela aberta: ela sai da frente. Reaberta pelo painel, fica.
+    if (view.status === 'expirado' && wasOpen) setTimeout(() => window.close(), 5000);
+    wasOpen = view.status === 'aberto';
   } catch (e) {
     $('msg').textContent = 'O bot não respondeu: ' + e.message;
     $('msg').className = 'neg';
