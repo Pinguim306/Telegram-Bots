@@ -1142,15 +1142,20 @@ export class TraderEngine {
     let aiNote = '';
     if (this.advisor) {
       const rc = analysis.rugcheck;
+      // Na curve o RugCheck conta o vault como carteira (top 10 perto de 100% em
+      // token normal) e costuma devolver 0 holders: vale a leitura on-chain, que
+      // já exclui o vault. Sem ela, a IA recebe "desconhecido", não o número errado.
+      const rcTop10 = rc.available && !curve ? rc.top10Pct : null;
+      const rcHolders = rc.available && !(curve && rc.holderCount === 0) ? rc.holderCount : null;
+      const seen = analysis.holders;
       const verdict = await this.advisor.judge({
         snap,
         sources: cand.sources,
         entryScore: entry.score,
         entryReasons: entry.reasons,
         report,
-        holderCount:
-          (rc.available ? rc.holderCount : null) ?? analysis.holders?.holderCount ?? null,
-        top10Pct: (rc.available ? rc.top10Pct : null) ?? analysis.holders?.top10Pct ?? null,
+        holderCount: (curve ? seen?.holderCount : null) ?? rcHolders ?? seen?.holderCount ?? null,
+        top10Pct: rcTop10 ?? seen?.top10Pct ?? null,
         lpLockedPct: rc.available ? rc.lpLockedPct : null,
         linkage: analysis.linkage ?? null,
         curve,

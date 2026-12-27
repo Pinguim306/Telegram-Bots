@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { NoBalanceError, PaperBroker } from '../src/brokers.js';
 import { loadTraderConfig } from '../src/config.js';
 import { getDailyStats, listClosedPositions, listDecisions, listOpenPositions, openTraderDb, type Db } from '../src/db.js';
-import type { Advisor, AdvisorVerdict } from '../src/advisor.js';
+import type { Advisor, AdvisorInput, AdvisorVerdict } from '../src/advisor.js';
 import { cachedSource, TraderEngine, type Sources } from '../src/engine.js';
 import type {
   Candidate,
@@ -389,6 +389,24 @@ describe('TraderEngine', () => {
     expect(listOpenPositions(db, 'paper')).toHaveLength(0);
     expect(engine.lastTick!.gateTally['ia']).toBe(1);
     expect(await broker.balanceSol()).toBe(cfg.sizing.paperStartBalanceSol);
+  });
+
+  it('na curve, a IA recebe a concentração on-chain — a do RugCheck inclui o vault', async () => {
+    const seen: AdvisorInput[] = [];
+    const advisor: Advisor = {
+      judge: async (input) => {
+        seen.push(input);
+        return { decision: 'pular', confidence: 99, reason: 'teste' };
+      },
+    };
+    const sources = fakeSources({ snap: snap({ dexId: 'pumpfun', liquidityUsd: null }) });
+    sources.rugcheck = async () => ({ ...cleanRugcheck, top10Pct: 100, holderCount: 0 });
+    const chain = new FakeChain();
+    chain.getTopHolders = async () => ({ top1Pct: 4, top10Pct: 22, holderCount: 41, source: 'onchain' });
+    const broker = new PaperBroker(db, cfg.execution, cfg.sizing);
+    await new TraderEngine(cfg, db, broker, chain, sources, log, advisor).tick(T0);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ curve: true, top10Pct: 22, holderCount: 41 });
   });
 
   it('IA "pular" com confiança BAIXA não veta — a dúvida da IA não é certeza', async () => {
